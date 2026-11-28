@@ -251,10 +251,12 @@ First run:
 
 ## Camera
 
-The bridge runs the printer's stock mjpg-streamer on port 8080. In Mainsail
-add a webcam with stream URL `http://<printer-ip>:8080/?action=stream` and
-snapshot URL `http://<printer-ip>:8080/?action=snapshot`. Its output goes to
-`/usr/data/logs/c5-camera.log`.
+The bridge runs the printer's stock mjpg-streamer on port 8080. In Mainsail or
+Fluidd add a webcam with service (streaming mode) **UV4L-MJPEG**, stream URL
+`http://<printer-ip>:8080/?action=stream` and snapshot URL
+`http://<printer-ip>:8080/?action=snapshot`. UV4L-MJPEG shows the stream as
+it comes; the adaptive mode fetches a snapshot per frame instead. Its output
+goes to `/usr/data/logs/c5-camera.log`.
 
 ## 3MF uploads
 
