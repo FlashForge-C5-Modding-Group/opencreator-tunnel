@@ -1,4 +1,3 @@
-
 #!/bin/sh
 # Enable USB peripheral mode (Raspberry Pi, Armbian on RK3328 and Orange Pi Zero 3W)
 # and install the c5-tunnel gadget service plus the klipper.service drop-in.
@@ -12,6 +11,24 @@ ensure_line() {  # ensure_line FILE LINE
 }
 
 BOARD=other
+
+# Orange Pi Zero 3W: official image uses orangepiEnv.txt, Armbian armbianEnv.txt.
+OPI_ENV=
+for f in /boot/orangepiEnv.txt /boot/armbianEnv.txt; do
+    if [ -f "$f" ]; then OPI_ENV=$f; break; fi
+done
+OPI_FDT=
+if [ -n "$OPI_ENV" ]; then
+    OPI_FDT=$(sed -n 's/^[[:space:]]*fdtfile=[[:space:]]*//p' "$OPI_ENV" | tail -n 1)
+fi
+IS_ZERO3W=0
+if tr '\0' '\n' < /proc/device-tree/compatible 2>/dev/null |
+        grep -qx 'xunlong,orangepi-zero3w'; then
+    IS_ZERO3W=1
+fi
+case "$OPI_FDT" in
+    *sun60i-a733-orangepi-zero3w.dtb) IS_ZERO3W=1 ;;
+esac
 
 if grep -qa "Raspberry Pi" /proc/device-tree/model 2>/dev/null; then
     BOARD=raspberry-pi
@@ -61,18 +78,12 @@ elif [ -f /boot/armbianEnv.txt ] &&
 
     echo "configured the RK3328 OTG port for peripheral mode in $ENV"
 
-elif [ -f /boot/armbianEnv.txt ] &&
-        tr '\0' '\n' < /proc/device-tree/compatible 2>/dev/null |
-        grep -qx 'xunlong,orangepi-zero3w'; then
+elif [ "$IS_ZERO3W" -eq 1 ]; then
     BOARD=orangepi-zero3w
-    ENV=/boot/armbianEnv.txt
     NODE=/soc@3000000/usbc2@12/xhci2-controller@6a00000
 
-    FDTFILE=$(sed -n 's/^[[:space:]]*fdtfile=[[:space:]]*//p' "$ENV" | tail -n 1)
-    [ -n "$FDTFILE" ] || {
-        echo "error: fdtfile is missing from $ENV" >&2
-        exit 1
-    }
+    FDTFILE=$OPI_FDT
+    [ -n "$FDTFILE" ] || FDTFILE=allwinner/sun60i-a733-orangepi-zero3w.dtb
 
     case "$FDTFILE" in
         /*) DTB=$FDTFILE ;;
@@ -98,32 +109,58 @@ elif [ -f /boot/armbianEnv.txt ] &&
         exit 1
     }
 
-    current_mode=$(fdtget -t s "$DTB" "$NODE" role-switch-default-mode 2>/dev/null || true)
+    # Helper that sets dr_mode=peripheral; it runs now, after every
+    # apt/dpkg operation and at boot (a kernel update restores the DTB).
+    cat > /usr/local/sbin/c5-dtb-fix.sh <<'EOF'
+#!/bin/sh
+D='@DTB@'
+N='@NODE@'
+FLAG=/var/lib/c5-dtb-fix.rebooted
 
-    if [ "$current_mode" != "device" ]; then
-        BACKUP="${DTB}.pre-c5-tunnel"
+fdtget -p "$D" "$N" >/dev/null 2>&1 || { echo "c5-dtb-fix: DTB or node not found" >&2; exit 1; }
+if [ "$(fdtget -t s "$D" "$N" dr_mode 2>/dev/null)" != peripheral ]; then
+    mkdir -p /var/backups/c5-dtb &&
+    cp -p "$D" "/var/backups/c5-dtb/$(date +%Y%m%d-%H%M%S).dtb" || exit 1
+    fdtput -t s "$D" "$N" dr_mode peripheral || exit 1
+    sync
+    echo "c5-dtb-fix: DTB fixed"
+fi
+[ "$(fdtget -t s "$D" "$N" dr_mode)" = peripheral ] || { echo "c5-dtb-fix: verification failed" >&2; exit 1; }
+[ "$1" = boot ] || exit 0
 
-        if [ -e "$BACKUP" ]; then
-            n=1
-            while [ -e "${BACKUP}.${n}" ]; do
-                n=$((n + 1))
-            done
-            BACKUP="${BACKUP}.${n}"
-        fi
+if [ "$(tr -d '\0' 2>/dev/null < "/proc/device-tree$N/dr_mode")" = peripheral ]; then
+    rm -f "$FLAG"
+    exit 0
+fi
+# Reboot only once, to avoid a boot loop.
+[ -e "$FLAG" ] && { echo "c5-dtb-fix: already rebooted once, giving up" >&2; exit 1; }
+touch "$FLAG" && sync && systemctl reboot
+EOF
+    sed -i "s|@DTB@|$DTB|; s|@NODE@|$NODE|" /usr/local/sbin/c5-dtb-fix.sh
+    chmod 755 /usr/local/sbin/c5-dtb-fix.sh
 
-        cp -p "$DTB" "$BACKUP"
-        echo "created device tree backup: $BACKUP"
+    /usr/local/sbin/c5-dtb-fix.sh
 
-        fdtput -t s "$DTB" "$NODE" role-switch-default-mode device
+    cat > /etc/systemd/system/c5-dtb-fix.service <<'EOF'
+[Unit]
+Description=DTB fix for the C5 USB gadget
+Before=c5-tunnel-gadget.service klipper.service
 
-        verified=$(fdtget -t s "$DTB" "$NODE" role-switch-default-mode)
-        [ "$verified" = "device" ] || {
-            echo "error: failed to verify USB device mode in $DTB" >&2
-            exit 1
-        }
-    fi
+[Service]
+Type=oneshot
+ExecStart=/usr/local/sbin/c5-dtb-fix.sh boot
 
-    echo "configured Orange Pi Zero 3W USB controller for device mode in $DTB"
+[Install]
+WantedBy=multi-user.target
+EOF
+
+    echo 'DPkg::Post-Invoke { "[ ! -x /usr/local/sbin/c5-dtb-fix.sh ] || /usr/local/sbin/c5-dtb-fix.sh || true"; };' \
+        > /etc/apt/apt.conf.d/99-c5-dtb-fix
+
+    systemctl daemon-reload
+    systemctl enable c5-dtb-fix.service
+
+    echo "configured Orange Pi Zero 3W USB controller for peripheral mode in $DTB"
 
 else
     echo "no board-specific USB peripheral configuration available."
@@ -156,6 +193,17 @@ else\
     UDCS=$(ls /sys/class/udc 2>/dev/null || true)\
 fi' "$GADGET_TMP"
 
+    # The compatible string may differ between images: force the UDC.
+    sed -i 's/grep -qx "xunlong,orangepi-zero3w"; then$/grep -q "sun60i\\|orangepi-zero3w"; then/' "$GADGET_TMP"
+    # Older gadget layout, with a single "udc=..." line.
+    grep -q '6a00000\.xhci2-controller' "$GADGET_TMP" ||
+        sed -i 's/^\([[:space:]]*\)udc=.*/\1udc=6a00000.xhci2-controller/' "$GADGET_TMP"
+
+    grep -q '6a00000\.xhci2-controller' "$GADGET_TMP" || {
+        echo "error: could not set the UDC in $GADGET_SOURCE" >&2
+        exit 1
+    }
+
     install -m 755 "$GADGET_TMP" "$GADGET_INSTALL"
     rm -f "$GADGET_TMP"
     trap - EXIT HUP INT TERM
@@ -173,7 +221,10 @@ install -m 644 klipper-c5-tunnel.conf /etc/systemd/system/klipper.service.d/c5-t
 systemctl daemon-reload
 systemctl enable c5-tunnel-gadget.service
 
-if [ -n "$(ls /sys/class/udc 2>/dev/null)" ]; then
+if [ "$BOARD" = orangepi-zero3w ] &&
+        [ "$(tr -d '\0' 2>/dev/null < "/proc/device-tree$NODE/dr_mode")" != peripheral ]; then
+    echo "reboot required; then check: ls -l /dev/ttyGS*"
+elif [ -n "$(ls /sys/class/udc 2>/dev/null)" ]; then
     systemctl start c5-tunnel-gadget.service
     ls -l /dev/ttyGS*
 else
