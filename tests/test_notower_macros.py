@@ -85,6 +85,12 @@ class NotowerArmingTests(unittest.TestCase):
                       if line.startswith(("AFC_SELECT_TOOL", "LINE_PURGE"))]
         self.assertGreater(armed, max(selections))
 
+    def test_purges_at_the_print_temperature_not_the_first_layer_one(self):
+        out = start({"TOOL": "0", "TOOLS": "0", "USED_TOOLS": "0,2",
+                     "HOTEND": "220", "HOTEND2": "240", "POOP": "1.5",
+                     "PRINT_TEMP0": "210", "PRINT_TEMP2": "235"})
+        self.assertIn(NOTOWER + "VARIABLE=temps VALUE=[210.0,220.0,235.0,220.0]", out)
+
     def test_single_tool_or_no_poop_never_arms(self):
         for params in ({"TOOL": "1", "TOOLS": "1", "HOTEND": "220", "POOP": "2"},
                        {"TOOL": "0", "TOOLS": "0", "USED_TOOLS": "0,1",
@@ -143,21 +149,26 @@ class NotowerPurgeTests(unittest.TestCase):
         self.assertTrue(all(move <= 100.0 for move in moves))
         self.assertTrue(all(line.endswith(" F249") for line in out
                             if line.startswith("G1 E") and "E-" not in line))
-        # The part fan at full for cool_time, back to the print's speed, then
-        # straight out of the bucket
-        self.assertEqual(out[-7:], ["G1 E-1.0 F1200", "M400",
-                                    "SET_FAN_SPEED FAN=fanM106 SPEED=1",
-                                    "G4 P3000",
+        # Part fan at full from the first purge move, back to the print's speed
+        # as the retract ends, then straight out of the bucket: no waiting
+        first_move = next(i for i, line in enumerate(out) if line.startswith("G1 E"))
+        self.assertLess(out.index("SET_FAN_SPEED FAN=fanM106 SPEED=1"), first_move)
+        self.assertEqual(out[-4:], ["G1 E-1.0 F1200",
                                     "SET_FAN_SPEED FAN=fanM106 SPEED=0.4",
                                     "C5_LEAVE_PURGE_BUCKET",
                                     "RESTORE_GCODE_STATE NAME=OC_NOTOWER"])
+        self.assertEqual([line for line in out if line.startswith(("G4", "M400"))], [])
 
-    def test_slicer_density_and_hotter_target_win(self):
+    def test_slicer_density_and_print_temperature_over_a_hotter_target(self):
         out = self.purge(245.0, grams=1.0, temps=[0.0, 230.0, 0.0, 0.0],
                          densities=[0.0, 1.27, 0.0, 0.0])
-        self.assertIn("SET_HEATER_TEMPERATURE HEATER=extruder1 TARGET=245.0", out)
+        self.assertIn("SET_HEATER_TEMPERATURE HEATER=extruder1 TARGET=230.0", out)
         self.assertAlmostEqual(sum(self.extruded(out)),
                                1000.0 / 1.27 / 2.40528, delta=0.1)
+
+    def test_current_target_without_a_print_temperature(self):
+        out = self.purge(245.0, grams=1.0, temps=[0.0, 0.0, 0.0, 0.0])
+        self.assertIn("SET_HEATER_TEMPERATURE HEATER=extruder1 TARGET=245.0", out)
 
 
 if __name__ == "__main__":
