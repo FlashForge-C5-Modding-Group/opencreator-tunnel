@@ -139,8 +139,8 @@ class PrintStartMaterialTests(unittest.TestCase):
         self.assertEqual(
             [line for line in commands
              if line.startswith("SET_HEATER_TEMPERATURE")],
-            ["SET_HEATER_TEMPERATURE HEATER=extruder TARGET=100.0",
-             "SET_HEATER_TEMPERATURE HEATER=extruder TARGET=220.0",
+            ["SET_HEATER_TEMPERATURE HEATER=extruder TARGET=220.0",
+             "SET_HEATER_TEMPERATURE HEATER=extruder TARGET=100.0",
              "SET_HEATER_TEMPERATURE HEATER=extruder TARGET=220.0"])
         self.assertEqual(
             [line for line in commands if line.startswith("AFC_SELECT_TOOL")],
@@ -188,7 +188,7 @@ class PrintStartMappingTests(unittest.TestCase):
 def render_runout(name, tool, sensors, temp=220):
     printer = {
         "gcode_macro C5_FILAMENT_RUNOUT": {
-            "tool": tool, "temp": temp, "load_length": 80,
+            "tool": tool, "temp": temp, "load_length": 120, "load_speed": 8,
         },
         "extruder": {"target": 215.},
         "extruder1": {"target": 216.},
@@ -198,6 +198,38 @@ def render_runout(name, tool, sensors, temp=220):
     printer.update(sensors)
     return macro_template(FILAMENT_CONFIG, name).render(
         printer=printer, params={})
+
+
+class RunoutWaitTests(unittest.TestCase):
+    def render_runout_macro(self, params):
+        return macro_template(FILAMENT_CONFIG, "C5_FILAMENT_RUNOUT").render(
+            printer={"extruder1": {"target": 220., "can_extrude": True}},
+            params=params, retract_length=100, retract_speed=10)
+
+    def test_runout_without_backup_waits_at_the_bucket(self):
+        output = self.render_runout_macro({"TOOL": "1"})
+        self.assertLess(output.index("G1 E-100"),
+                        output.index("C5_MOVE_TO_PURGE_BUCKET"))
+        self.assertLess(output.index("C5_MOVE_TO_PURGE_BUCKET"),
+                        output.index("_OC_RUNOUT_PROMPT"))
+
+    def test_runout_with_backup_goes_straight_to_the_switch(self):
+        output = self.render_runout_macro({"TOOL": "1", "TO": "2"})
+        self.assertIn("_OC_RUNOUT_SWITCH TO=2", output)
+        self.assertNotIn("C5_MOVE_TO_PURGE_BUCKET", output)
+
+    def test_prompt_loads_only_from_the_button(self):
+        output = render_runout("_OC_RUNOUT_PROMPT", 1, {})
+        self.assertIn("Load|_OC_RUNOUT_LOAD_CONTINUE|primary", output)
+        self.assertNotIn("C5_TOOL_PURGE", output)
+
+    def test_load_purges_at_the_load_speed_then_resumes(self):
+        output = render_runout("_OC_RUNOUT_LOAD_CONTINUE", 1, {
+            "filament_switch_sensor extruder1_tool_start": {
+                "filament_detected": True},
+        })
+        self.assertIn("C5_TOOL_PURGE LENGTH=120 SPEED=8", output)
+        self.assertLess(output.index("C5_TOOL_PURGE"), output.index("RESUME"))
 
 
 class RunoutFilamentTests(unittest.TestCase):
@@ -236,7 +268,7 @@ class RunoutFilamentTests(unittest.TestCase):
                         output)
                     self.assertIn(
                         "TEMPERATURE_WAIT SENSOR=extruder MINIMUM=218", output)
-                    self.assertIn("C5_TOOL_PURGE LENGTH=80", output)
+                    self.assertIn("C5_TOOL_PURGE LENGTH=120 SPEED=8", output)
                     self.assertIn("RESUME", output)
                     self.assertNotIn("HEATER=extruder0", output)
                     self.assertNotIn("SENSOR=extruder0", output)
@@ -309,6 +341,8 @@ class StopMacroMachine:
             },
             "print_stats": {"state": state},
             "output_pin lower_bed_on_end": {"value": float(lower_bed)},
+            # C5_SAVE_BABYSTEP is optional; model a firmware without it.
+            "gcode": {"commands": {}},
         }
         self.heaters = [220., 215., 210., 205., 60.]
         self.fans = {0: 1., 2: 1., 3: 1.}
@@ -405,6 +439,8 @@ class StopMacroMachine:
             self.saved_relative = self.relative
         elif command == "G91":
             self.relative = True
+        elif command == "G90":
+            self.relative = False
         elif command == "RESTORE_GCODE_STATE":
             self.relative = self.saved_relative
         elif command == "G1":
@@ -425,7 +461,8 @@ class StopMacroMachine:
             fields = dict(word.split("=", 1) for word in words[1:])
             self.variables[(fields["MACRO"], fields["VARIABLE"])] = fields["VALUE"]
         elif command not in ("M400", "STEPPER_RESONANCE_DAMP_DISABLE",
-                             "SET_PAUSE_NEXT_LAYER", "SET_PAUSE_AT_LAYER"):
+                             "SET_PAUSE_NEXT_LAYER", "SET_PAUSE_AT_LAYER",
+                             "SET_SKEW"):
             raise AssertionError("Unmodelled command: %s" % name)
 
 
