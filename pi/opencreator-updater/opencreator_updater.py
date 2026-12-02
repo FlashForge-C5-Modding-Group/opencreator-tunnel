@@ -27,11 +27,12 @@ from pathlib import Path
 # re-recover bases from git history, after some installs got wrong ones).
 MERGE_VERSION = "2"
 SAVE_CONFIG = re.compile(rb"^#\*# <-* SAVE_CONFIG -*>", re.M)
-# "--urgent" in an opencreator-fs commit message: configs that conflict take
-# the update anyway (the user's copy is kept as <file>.mine). For fixes a
-# half-merged config would break, like a macro one file calls and a
-# conflicted file defines.
-URGENT = re.compile(rb"(^|\s)--urgent(\s|$)")
+# "--urgent" at the end of a line of an opencreator-fs commit message (also
+# "--urgent -nover"): configs that conflict take the update anyway (the user's
+# copy is kept as <file>.mine). For fixes a half-merged config would break,
+# like a macro one file calls and a conflicted file defines. Only at the end
+# of a line, so a message that merely mentions the flag doesn't trigger it.
+URGENT = re.compile(rb"(^|\s)--urgent([ \t]+-nover)?[ \t]*$", re.M)
 MOONRAKER = "http://127.0.0.1:7125"
 
 # printer SoC
@@ -372,10 +373,32 @@ class Updater:
         m = SAVE_CONFIG.search(data)
         new = tmpl
         if m:
-            new = tmpl.rstrip(b"\n") + b"\n\n" + data[m.start():]
+            # The template's own SAVE_CONFIG block (defaults for a new install)
+            # gives way to the printer's calibration: one block, not two.
+            new = normalize(tmpl).rstrip(b"\n") + b"\n\n" + data[m.start():]
         self.publish(name, live, new, base, tmpl)
         self.log("%s: URGENT update -- %s; took the update, your copy is %s"
                  % (name, why, mine.name))
+
+    def repair_save_config(self):
+        """A live config with more than one SAVE_CONFIG block keeps the last one.
+        Urgent updates before this fix put the template's default block ahead of
+        the printer's calibration, so the last block is the printer's own."""
+        for path in sorted(self.config.rglob("*.cfg")):
+            if self.state in path.parents:
+                continue
+            try:
+                data = path.read_bytes()
+                blocks = list(SAVE_CONFIG.finditer(data))
+                if len(blocks) < 2:
+                    continue
+                write_atomic(path.with_name(path.name + ".before-save-fix"), data)
+                write_atomic(path, data[:blocks[0].start()] + data[blocks[-1].start():])
+                self.log("%s: had %d SAVE_CONFIG blocks; kept the last (the printer's calibration), "
+                         "the old file is %s.before-save-fix"
+                         % (path.relative_to(self.config), len(blocks), path.name))
+            except OSError as e:
+                self.log("%s: SAVE_CONFIG repair failed: %s" % (path.name, e))
 
     def ensure_model_file(self) -> bool:
         """printer.base.cfg only gets the Pro hardware through printer.model.cfg.
@@ -687,6 +710,7 @@ class SocUpdater(Updater):
                 self.log("syncing LoopScript files from opencreator-fs %s" % head)
                 self.sync_loopscript()
                 write_atomic(self.loopscript_applied, (head + "\n").encode())
+        self.repair_save_config()
         if self._read(self.applied) == head and self._read(self.merge_version) == MERGE_VERSION:
             return True
         if self._conflicted == (head, self.config_state()):
@@ -955,6 +979,7 @@ class PiUpdater(Updater):
         except UpdateError:
             head = None
         try:
+            self.repair_save_config()
             _, conflicts = self.merge_configs(self.repo / self.template_rel, urgent=self.urgent())
             self.record_success(conflicts, head)
         finally:
