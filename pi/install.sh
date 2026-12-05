@@ -229,7 +229,9 @@ cors_domains:
 enable_object_processing: True
 
 [update_manager]
-refresh_interval: 168
+refresh_interval: 24
+refresh_window: 0-23
+enable_auto_refresh: True
 
 [update_manager fluidd]
 type: web
