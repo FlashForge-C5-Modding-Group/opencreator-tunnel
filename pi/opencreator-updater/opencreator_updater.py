@@ -64,9 +64,12 @@ EARLY_HOOK = Path("/usr/prog/module/driver.sh")
 STOCK_STARTUP = (Path("/usr/prog/app_startup.sh"), Path("/usr/prog/PROGRAM/runFirmwareExe.sh"))
 SOC_LOG = Path("/tmp/opencreator-updater.log")
 # off, manual or auto, from updates.conf in the config folder (read every minute).
-# Anything else, or no file, is manual: an update is only applied when asked for.
+# No file or no mode is auto: an update from Fluidd/Mainsail installs right away.
+# A value that isn't one of the three is manual: whoever wrote it wanted a change,
+# so a typo doesn't install anything they didn't ask for.
 UPDATE_MODES = ("off", "manual", "auto")
-DEFAULT_MODE = "manual"
+DEFAULT_MODE = "auto"
+UNKNOWN_MODE = "manual"
 UPDATES_CONF = "updates.conf"
 UPDATES_CONF_TEXT = """\
 # OpenCreator updates, read every minute:
@@ -74,8 +77,8 @@ UPDATES_CONF_TEXT = """\
 #   manual  an update Moonraker downloaded is only installed when you run OC_UPDATE
 #   auto    an update Moonraker downloaded is installed right away
 # Installing covers configs, OpenCreator's startup files, Kalico and the MCU
-# firmware. Anything other than these three counts as manual.
-mode: manual
+# firmware. A value other than these three counts as manual.
+mode: auto
 """
 # OC_UPDATE (commands/oc-update) leaves this; in /tmp, so it doesn't outlive a reboot.
 UPDATE_REQUEST = Path("/tmp/opencreator-update.request")
@@ -1043,7 +1046,7 @@ class SocUpdater(Updater):
             pass
 
     def mode(self) -> str:
-        """off, manual or auto from updates.conf, written with the default (manual)
+        """off, manual or auto from updates.conf, written with the default (auto)
         when missing. Changes are logged once."""
         text = None
         try:
@@ -1059,7 +1062,7 @@ class SocUpdater(Updater):
             pass
         m = re.search(r"^[ \t]*mode[ \t]*[:=][ \t]*([A-Za-z]+)", text or "", re.M)
         value = m.group(1).lower() if m else None
-        mode = value if value in UPDATE_MODES else DEFAULT_MODE
+        mode = value if value in UPDATE_MODES else DEFAULT_MODE if value is None else UNKNOWN_MODE
         if mode != self._mode:
             note = "" if value in UPDATE_MODES else " (%s)" % (
                 "no mode set" if value is None else "'%s' isn't off, manual or auto" % value)
