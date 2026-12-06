@@ -65,17 +65,99 @@ if [ -d "$KDIR/.git" ] && command -v git >/dev/null 2>&1; then
 fi
 
 # --- 3. Klipper section [oc_cancel_now] -----------------------------------
-if grep -rqs '^\[oc_cancel_now\]' "$KLIPPER_CFG_DIR" --include='*.cfg'; then
-  say "Klipper: [oc_cancel_now] already present, left as is"
-else
-  K=
-  for f in printer.base.cfg printer.my.macro.cfg; do
-    [ -f "$KLIPPER_CFG_DIR/$f" ] && { K="$KLIPPER_CFG_DIR/$f"; break; }
-  done
-  [ -n "$K" ] || die "no printer.base.cfg or printer.my.macro.cfg in $KLIPPER_CFG_DIR; add [oc_cancel_now] to your Klipper config by hand"
-  printf '\n[oc_cancel_now]\n' >> "$K" || die "cannot write $K"
-  say "Klipper: added [oc_cancel_now] to $K"
-fi
+MY_CFG="$KLIPPER_CFG_DIR/my-printer.cfg"
+PRINTER_CFG="$KLIPPER_CFG_DIR/printer.cfg"
+
+[ -f "$PRINTER_CFG" ] || die "printer.cfg not found: $PRINTER_CFG"
+touch "$MY_CFG" || die "cannot create $MY_CFG"
+
+python3 - "$KLIPPER_CFG_DIR" <<'PYCONFIG'
+from pathlib import Path
+import re
+import sys
+
+config = Path(sys.argv[1])
+target = config / "my-printer.cfg"
+printer = config / "printer.cfg"
+legacy_files = [
+    config / "printer.base.cfg",
+    config / "printer.my.macro.cfg",
+]
+
+header = re.compile(r"^\s*\[oc_cancel_now\]\s*(?:#.*)?$", re.I)
+section_header = re.compile(r"^\s*\[[^]]+\]")
+
+def split_sections(text):
+    lines = text.splitlines(keepends=True)
+    blocks = []
+    current = []
+    for line in lines:
+        if section_header.match(line):
+            if current:
+                blocks.append(current)
+            current = [line]
+        elif current:
+            current.append(line)
+        else:
+            blocks.append([line])
+    if current:
+        blocks.append(current)
+    return blocks
+
+def is_owned(block):
+    return bool(block and header.match(block[0].rstrip("\r\n")))
+
+target_blocks = split_sections(target.read_text())
+owned_target = [b for b in target_blocks if is_owned(b)]
+
+legacy_blocks = []
+for path in legacy_files:
+    if path.exists():
+        for block in split_sections(path.read_text()):
+            if is_owned(block):
+                legacy_blocks.append(block)
+
+if not owned_target:
+    if legacy_blocks:
+        target_blocks.append(legacy_blocks[0])
+    else:
+        target_blocks.append(["\n", "[oc_cancel_now]\n"])
+    target.write_text("".join(
+        line for block in target_blocks for line in block
+    ))
+
+for path in legacy_files:
+    if path.exists():
+        blocks = split_sections(path.read_text())
+        cleaned = [b for b in blocks if not is_owned(b)]
+        path.write_text("".join(
+            line for block in cleaned for line in block
+        ))
+
+lines = printer.read_text().splitlines(keepends=True)
+include = "[include my-printer.cfg]"
+lines = [line for line in lines if line.strip() != include]
+
+save_index = next(
+    (i for i, line in enumerate(lines) if "SAVE_CONFIG" in line),
+    None,
+)
+entry = include + "\n"
+
+if save_index is None:
+    if lines and not lines[-1].endswith("\n"):
+        lines[-1] += "\n"
+    lines.append(entry)
+else:
+    lines.insert(save_index, entry)
+
+printer.write_text("".join(lines))
+print("[OK] [oc_cancel_now] migrated to my-printer.cfg")
+print("[OK] Legacy sections removed")
+print("[OK] Shared include ensured in printer.cfg")
+PYCONFIG
+[ "$?" -eq 0 ] || die "Klipper config migration failed"
+say "Klipper: configuration migrated to my-printer.cfg"
 
 # --- 4. Moonraker section [opencreator_cancel] ----------------------------
 M=${MOONRAKER_CONF:-}
