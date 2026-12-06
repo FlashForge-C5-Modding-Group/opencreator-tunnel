@@ -15,7 +15,7 @@ archived.
 SBC (Klipper, Moonraker, Mainsail)
   /dev/ttyGS0..3  --USB gadget, 4x gser serial-->  printer usbfs bulk endpoints
                                                    c5_bridge.py + urb_reader
-                                                     ttyS2  mainBoardGD  230400
+                                                     ttyS2  mainBoardGD  460800
                                                      ttyS4  heaterBoard  230400
                                                      ttyS5  eBoard       460800
                                                      ttyS7  levelBoard   230400

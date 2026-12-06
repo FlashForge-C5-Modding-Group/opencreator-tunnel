@@ -23,7 +23,7 @@ import time
 import traceback
 
 PORTS = (
-    ("mainboardgd", "/dev/ttyS2", 230400, (), "1.0"),
+    ("mainboardgd", "/dev/ttyS2", 460800, (), "1.0"),
     ("heaterboard", "/dev/ttyS4", 230400, ("N", "E"), "1.1"),
     ("eboard", "/dev/ttyS5", 460800, ("E", "N"), "1.2"),
     ("levelboard", "/dev/ttyS7", 230400, ("N", "E"), "1.3"),
