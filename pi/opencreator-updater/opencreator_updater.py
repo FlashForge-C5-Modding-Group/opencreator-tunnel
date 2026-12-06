@@ -15,6 +15,7 @@ import json
 import os
 import re
 import shutil
+import signal
 import stat
 import subprocess
 import sys
@@ -26,6 +27,14 @@ from pathlib import Path
 # Bumped when a one-time migration must run again on every config (v2:
 # re-recover bases from git history, after some installs got wrong ones).
 MERGE_VERSION = "2"
+# A git clone or fetch is stopped after this long. Where the network drops
+# packets (a printer kept off the internet) git otherwise waits out the kernel's
+# connect timeout, over two minutes, every time.
+NET_TIMEOUT = 300
+# A step that failed on the network waits this long before it is tried again,
+# doubling each time up to RETRY_MOST; a new commit or changed configs retry at once.
+RETRY_FIRST = 120
+RETRY_MOST = 6 * 3600
 SAVE_CONFIG = re.compile(rb"^#\*# <-* SAVE_CONFIG -*>", re.M)
 # "--urgent" at the end of a line of an opencreator-fs commit message (also
 # "--urgent -nover"): configs that conflict take the update anyway (the user's
@@ -34,6 +43,8 @@ SAVE_CONFIG = re.compile(rb"^#\*# <-* SAVE_CONFIG -*>", re.M)
 # of a line, so a message that merely mentions the flag doesn't trigger it.
 URGENT = re.compile(rb"(^|\s)--urgent([ \t]+-nover)?[ \t]*$", re.M)
 MOONRAKER = "http://127.0.0.1:7125"
+# oc_plugin.py (the plugin manager) adds this to printer.cfg; no template has it.
+PLUGIN_INCLUDE = b"[include plugins/*.cfg]"
 
 # printer SoC
 OCDIR = Path("/usr/data/opencreator")
@@ -52,6 +63,23 @@ FIRMWARE_EXE = Path("/usr/prog/PROGRAM/software/firmwareExe")
 EARLY_HOOK = Path("/usr/prog/module/driver.sh")
 STOCK_STARTUP = (Path("/usr/prog/app_startup.sh"), Path("/usr/prog/PROGRAM/runFirmwareExe.sh"))
 SOC_LOG = Path("/tmp/opencreator-updater.log")
+# off, manual or auto, from updates.conf in the config folder (read every minute).
+# Anything else, or no file, is manual: an update is only applied when asked for.
+UPDATE_MODES = ("off", "manual", "auto")
+DEFAULT_MODE = "manual"
+UPDATES_CONF = "updates.conf"
+UPDATES_CONF_TEXT = """\
+# OpenCreator updates, read every minute:
+#   off     nothing is updated, and the updater makes no network connections
+#   manual  an update Moonraker downloaded is only installed when you run OC_UPDATE
+#   auto    an update Moonraker downloaded is installed right away
+# Installing covers configs, OpenCreator's startup files, Kalico and the MCU
+# firmware. Anything other than these three counts as manual.
+mode: manual
+"""
+# OC_UPDATE (commands/oc-update) leaves this; in /tmp, so it doesn't outlive a reboot.
+UPDATE_REQUEST = Path("/tmp/opencreator-update.request")
+REQUEST_POLL_S = 2
 
 # MCU firmware the SoC updater keeps the boards on: hex file -> Klipper mcu name
 MCU_FIRMWARE_DIR = "mcu-firmware"
@@ -59,10 +87,11 @@ MCU_BOARDS = {"eBoard.hex": "mcu eboard", "heaterBoard.hex": "mcu eheaterboard",
               "levelBoard.hex": "mcu levelboard", "mainBoardGD.hex": "mcu"}
 MCU_FLASH_TIMEOUT = 900
 STOCK_CONTROL = Path("/usr/prog/PROGRAM/control")
-# A failed live flash is handed to startup.sh, which runs this at power-on
-# while the boards still sit in their bootloader.
+# A flash that can't run live (FlashForge's kernels) or failed live is handed
+# to startup.sh, which runs this at power-on while the boards still sit in
+# their bootloader.
 BOOT_FLASH_SH = r"""#!/bin/sh
-# Written by the OpenCreator updater after a live MCU flash failed.
+# Written by the OpenCreator updater: an MCU flash queued for power-on.
 DIR=/usr/data/opencreator/mcu-flash-pending
 LOG=/usr/data/logs/oc-mcu-flash-pending.log
 say() { echo "$(date '+%F %T') $*" >> "$LOG"; }
@@ -120,6 +149,16 @@ def normalize(data: bytes) -> bytes:
     return data[:m.start()] if m else data
 
 
+def history_key(data: bytes) -> bytes:
+    """What a live config and an old template are matched on, to find the
+    template the config is an unedited copy of: normalized, without the plugin
+    manager's include line, and without the blank lines at the end (adding that
+    line rewrites them). The include line is then kept by the merge like any
+    other edit of yours."""
+    lines = data.splitlines(True)
+    return b"".join(l for l in lines if l.strip() != PLUGIN_INCLUDE).rstrip()
+
+
 def write_atomic(path: Path, data: bytes, mode: int | None = None):
     path.parent.mkdir(parents=True, exist_ok=True)
     if path.is_dir():
@@ -149,6 +188,33 @@ def md5(path: Path) -> str:
     return hashlib.md5(path.read_bytes()).hexdigest()
 
 
+class Backoff:
+    """When to try a failed network step again: RETRY_FIRST after the first
+    failure, twice as long after each next one, up to RETRY_MOST. A different
+    key (a new commit, changed configs) is tried at once."""
+
+    def __init__(self, clock=time.monotonic):
+        self.clock = clock
+        self.key = None
+        self.at = 0.0
+        self.delay = 0
+
+    def ready(self, key) -> bool:
+        return key != self.key or self.clock() >= self.at
+
+    def failed(self, key) -> int:
+        self.delay = min(self.delay * 2, RETRY_MOST) if key == self.key else RETRY_FIRST
+        self.key, self.at = key, self.clock() + self.delay
+        return self.delay
+
+    def succeeded(self):
+        self.key = None
+
+
+def minutes(seconds) -> str:
+    return "%d min" % (seconds // 60) if seconds < 3600 else "%g h" % (seconds / 3600)
+
+
 class Updater:
     # Every .cfg in the template folder and its subfolders (AFC/, KAMP_LiTE/, ...)
     def __init__(self, config_dir, repo, template_rel, patterns=("**/*.cfg",), log_path=None,
@@ -170,6 +236,7 @@ class Updater:
         self._restarted_for = None  # a conflicted commit is re-merged every minute
         self._conflicted = None     # (head, config state) of the last conflicted merge
         self._transient = False
+        self._retry = Backoff()     # a merge that failed on the network
 
     # ---- plumbing -------------------------------------------------------------
     def log(self, msg):
@@ -180,14 +247,26 @@ class Updater:
         else:
             print(line, file=self.out, flush=True)
 
-    def git(self, *args, cwd=None, check=True) -> bytes:
+    def git(self, *args, cwd=None, check=True, timeout=None) -> bytes:
+        """timeout: for commands that use the network. git and the helpers it
+        starts (git-remote-https) are stopped together when it runs out."""
         env = dict(os.environ, GIT_TERMINAL_PROMPT="0")
         env["PATH"] = env.get("PATH", "") + ":/opt/bin"
-        r = subprocess.run(["git"] + list(args), cwd=str(cwd or self.repo), env=env,
-                           stdout=subprocess.PIPE, stderr=subprocess.PIPE)
-        if check and r.returncode != 0:
-            raise UpdateError("git %s: %s" % (args[0], r.stderr.decode("utf-8", "replace").strip()))
-        return r.stdout
+        p = subprocess.Popen(["git"] + list(args), cwd=str(cwd or self.repo), env=env,
+                             stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                             start_new_session=timeout is not None)
+        try:
+            out, err = p.communicate(timeout=timeout)
+        except subprocess.TimeoutExpired:
+            try:
+                os.killpg(p.pid, signal.SIGKILL)
+            except OSError:
+                p.kill()
+            p.communicate()
+            raise UpdateError("git %s: no answer within %d s" % (args[0], timeout))
+        if check and p.returncode != 0:
+            raise UpdateError("git %s: %s" % (args[0], err.decode("utf-8", "replace").strip()))
+        return out
 
     def head(self) -> str:
         return self.git("rev-parse", "HEAD").decode().strip()
@@ -238,7 +317,7 @@ class Updater:
         commits = self.git("log", "--diff-filter=AM", "--format=%H", "HEAD", "--", rel, cwd=repo).split()
         for commit in commits:
             raw = self.git("show", "%s:%s" % (commit.decode(), rel), cwd=repo)
-            if normalize(raw) == want:
+            if history_key(normalize(raw)) == want:
                 return raw
         return None
 
@@ -246,6 +325,7 @@ class Updater:
         """The template version the live file is an unedited copy of, from git
         history: (0, raw) found, (1, None) no exact match, (2, None) no history."""
         rel = "%s/%s" % (self.template_rel, name)
+        live_n = history_key(live_n)
         try:
             if self._history is None:
                 shallow = self.git("rev-parse", "--is-shallow-repository").strip() == b"true"
@@ -259,7 +339,8 @@ class Updater:
             # A shallow checkout's miss isn't conclusive: look in the full history.
             origin = self.git("remote", "get-url", "origin").decode().strip()
             full = Path(self._workdir()) / "history"
-            self.git("clone", "-q", "--no-checkout", origin, str(full), cwd=self._workdir())
+            self.git("clone", "-q", "--no-checkout", origin, str(full), cwd=self._workdir(),
+                     timeout=NET_TIMEOUT)
             self._history = (full, True)
             found = self._search(full, rel, live_n)
             return (0, found) if found is not None else (1, None)
@@ -518,6 +599,7 @@ class SocUpdater(Updater):
         kw.setdefault("model_detect", detect_machine)
         super().__init__(config_dir, clone, "fs/usr/data/config", log_path=log_path, **kw)
         self.ocdir = Path(ocdir)
+        self._kalico_retry = Backoff()
         self.loopscript_applied = self.ocdir / ".loopscript-commit"
         self.nginx = NGINX_CONF_D
         self.grumpyscreen = GRUMPYSCREEN_DIR
@@ -525,7 +607,17 @@ class SocUpdater(Updater):
         self.firmware_exe = FIRMWARE_EXE
         self.early_hook = EARLY_HOOK
         self.control = STOCK_CONTROL
+        # FlashForge's kernels (packages 2.0.x) can't flash the boards while
+        # Klipper runs, so updates are queued for the next power-on there.
+        # OpenCreator's kernel (the one with /proc/config.gz) flashes live.
+        self.live_flash = os.path.exists("/proc/config.gz")
         self.klipper = SOC_KLIPPER
+        self.updates_conf = self.config / UPDATES_CONF
+        self.request_file = UPDATE_REQUEST
+        self._mode = None           # the last mode read, to log changes once
+        self._announced = None      # the commit last reported as waiting for OC_UPDATE
+        self._own = Path(__file__).resolve()
+        self._own_started = None    # this file as watch() started it, set by watch()
 
     def ensure_clone(self) -> bool:
         if (self.repo / ".git").is_dir():
@@ -534,7 +626,8 @@ class SocUpdater(Updater):
         # Moonraker's update manager pulls, too).
         try:
             self.repo.parent.mkdir(parents=True, exist_ok=True)
-            self.git("clone", "-q", "--depth", "1", FS_GIT_URL, str(self.repo), cwd=self.repo.parent)
+            self.git("clone", "-q", "--depth", "1", FS_GIT_URL, str(self.repo), cwd=self.repo.parent,
+                     timeout=NET_TIMEOUT)
             self.log("cloned opencreator-fs into %s" % self.repo)
             return True
         except UpdateError as e:
@@ -590,6 +683,7 @@ class SocUpdater(Updater):
                 for s in (new / "scripts").glob("*.sh"):
                     self._chmod(s, 0o755)
                 self._chmod(new / "commands" / "oc-switchscreen", 0o755)
+                self._chmod(new / "commands" / "oc-update", 0o755)
             elif part == "firmware":
                 self._chmod(new / "firmwareExe", 0o755)
                 self._chmod(new / "driver.sh", 0o755)
@@ -715,6 +809,8 @@ class SocUpdater(Updater):
             return True
         if self._conflicted == (head, self.config_state()):
             return False
+        if not self._retry.ready((head, self.config_state())):
+            return False
         self.log("applying opencreator-fs %s" % head)
         self._transient = False
         try:
@@ -726,6 +822,11 @@ class SocUpdater(Updater):
         finally:
             self.cleanup()
         self._conflicted = (head, self.config_state()) if conflicts and not self._transient else None
+        if conflicts and self._transient:
+            wait = self._retry.failed((head, self.config_state()))
+            self.log("a step that needs the network failed; trying again in %s" % minutes(wait))
+        else:
+            self._retry.succeeded()
         if restart and (changed or self._restarted_for != head):
             self._restarted_for = head
             self.restart_klipper(conflicts)
@@ -760,6 +861,8 @@ class SocUpdater(Updater):
         record = self.state / "kalico-synced"
         if self._read(record) == head or not (self.klipper / ".git").exists():
             return
+        if not self._kalico_retry.ready(head):
+            return
         if self.printing():
             return
         try:
@@ -774,13 +877,16 @@ class SocUpdater(Updater):
             return
         try:
             before = self.git("rev-parse", "HEAD", cwd=self.klipper).decode().strip()
-            self.git("fetch", "--quiet", "--depth", "1", "origin", branch, cwd=self.klipper)
+            self.git("fetch", "--quiet", "--depth", "1", "origin", branch, cwd=self.klipper,
+                     timeout=NET_TIMEOUT)
             after = self.git("rev-parse", "FETCH_HEAD", cwd=self.klipper).decode().strip()
             if after != before:
                 self.git("reset", "--quiet", "--hard", "FETCH_HEAD", cwd=self.klipper)
         except UpdateError as e:
-            self.log("Kalico: not updated (%s); trying again later" % e)
+            wait = self._kalico_retry.failed(head)
+            self.log("Kalico: not updated (%s); trying again in %s" % (e, minutes(wait)))
             return
+        self._kalico_retry.succeeded()
         write_atomic(record, (head + "\n").encode())
         self.log("Kalico (%s): %s" % (branch, "updated %s -> %s" % (before[:9], after[:9])
                                       if after != before else "already up to date"))
@@ -842,6 +948,25 @@ class SocUpdater(Updater):
                 if not todo:
                     return
         attempt = ",".join("%s=%s" % (n, wanted[n]) for n in todo)
+        # A power-on flash still queued (the installer's, or one of these) owns
+        # the boards: a live flash now would reflash boards it already did and
+        # end in a failure banner for the ones it's still retrying.
+        if (self.ocdir / "mcu-flash-pending" / "flash.sh").exists():
+            return
+        if not self.live_flash:
+            # Queued once per set of files: the boards report the new VERSION
+            # after the power-on flash, and a flash that failed there isn't
+            # queued again until the files change.
+            if self._read(failed) == attempt:
+                return
+            if self.stage_boot_flash(todo, wanted):
+                write_atomic(failed, (attempt + "\n").encode())
+                try:
+                    self.api("/printer/gcode/script", "POST", {"script": 'RESPOND MSG="OpenCreator: '
+                             'MCU firmware update queued; power the printer off and on to flash it"'})
+                except Exception:
+                    pass
+            return
         if self._read(failed) == attempt or self.printing():
             return
         flasher = self.ocdir / "mcu-flash" / "oc-mcu-flash"
@@ -880,17 +1005,18 @@ class SocUpdater(Updater):
         except Exception:
             pass
 
-    def stage_boot_flash(self, names, wanted):
-        """Leave the boards that failed for startup.sh to flash at the next
-        power-on. An installer's pending flash is left as it is."""
+    def stage_boot_flash(self, names, wanted) -> bool:
+        """Leave the boards for startup.sh to flash at the next power-on;
+        True if they were staged (sync_mcu doesn't get here while a power-on
+        flash is still queued)."""
         pending = self.ocdir / "mcu-flash-pending"
-        if not names or (pending / "flash.sh").exists():
-            return
+        if not names:
+            return False
         controls = sorted(self.control.glob("[0-9]*")) if self.control.is_dir() else []
         tools = [controls[-1] / t for t in ("IAPCommand", "ISPCommand")] if controls else []
         if not tools or not all(t.is_file() for t in tools):
             self.log("MCU firmware: no IAPCommand/ISPCommand under %s; not staged for startup" % self.control)
-            return
+            return False
         shutil.rmtree(str(pending), ignore_errors=True)
         pending.mkdir(parents=True)
         for path in [self.repo / MCU_FIRMWARE_DIR / n for n in names] + tools:
@@ -900,10 +1026,155 @@ class SocUpdater(Updater):
                      "".join("%s  %s\n" % (wanted[n], n) for n in sorted(names)).encode())
         write_atomic(pending / "flash.sh", BOOT_FLASH_SH.encode(), 0o755)
         self.log("MCU firmware: %s staged for flashing at the next power-on" % ", ".join(names))
+        return True
 
     def _save_flashed(self, record: Path, flashed: dict):
         self.state.mkdir(parents=True, exist_ok=True)
         write_atomic(record, json.dumps(flashed, indent=1, sort_keys=True).encode())
+
+    # ---- update mode (updates.conf) and OC_UPDATE ----------------------------------
+    def respond(self, msg, error=False):
+        """A line in the Fluidd/Mainsail console (and the log)."""
+        self.log(msg)
+        try:
+            self.api("/printer/gcode/script", "POST", {"script": 'RESPOND %sMSG="%s"' % (
+                "TYPE=error " if error else "", msg.replace('"', "'"))})
+        except Exception:
+            pass
+
+    def mode(self) -> str:
+        """off, manual or auto from updates.conf, written with the default (manual)
+        when missing. Changes are logged once."""
+        text = None
+        try:
+            text = self.updates_conf.read_text(errors="replace")
+        except FileNotFoundError:
+            try:
+                write_atomic(self.updates_conf, UPDATES_CONF_TEXT.encode(), 0o644)
+                self.log("%s: written (mode: %s)" % (UPDATES_CONF, DEFAULT_MODE))
+                text = UPDATES_CONF_TEXT
+            except (OSError, UpdateError) as e:
+                self.log("%s: could not write it (%s)" % (UPDATES_CONF, e))
+        except OSError:
+            pass
+        m = re.search(r"^[ \t]*mode[ \t]*[:=][ \t]*([A-Za-z]+)", text or "", re.M)
+        value = m.group(1).lower() if m else None
+        mode = value if value in UPDATE_MODES else DEFAULT_MODE
+        if mode != self._mode:
+            note = "" if value in UPDATE_MODES else " (%s)" % (
+                "no mode set" if value is None else "'%s' isn't off, manual or auto" % value)
+            self.log("update mode: %s%s, from %s" % (mode, note, self.updates_conf))
+            self._mode = mode
+        return mode
+
+    def take_request(self) -> bool:
+        """True once for each OC_UPDATE."""
+        try:
+            self.request_file.unlink()
+            return True
+        except FileNotFoundError:
+            return False
+        except OSError as e:
+            self.log("can't clear the update request %s (%s)" % (self.request_file, e))
+            return False
+
+    def pending(self):
+        """The checkout's commit when it hasn't been fully applied, else None.
+        Local only: no network, and no clone when the checkout is missing."""
+        if not (self.repo / ".git").is_dir():
+            return None
+        try:
+            head = self.head()
+        except UpdateError:
+            return None
+        applied = self._read(self.applied) == head and self._read(self.merge_version) == MERGE_VERSION
+        if applied and self._read(self.loopscript_applied) == head:
+            return None
+        return head
+
+    def announce_pending(self):
+        """manual: say once per commit that an update is waiting for OC_UPDATE."""
+        head = self.pending()
+        if head is None or head == self._announced:
+            return
+        self._announced = head
+        self.respond("OpenCreator update %s is downloaded but not fully installed (updates.conf: "
+                     "mode: manual). Run OC_UPDATE to install it." % head[:7])
+
+    def update_pass(self):
+        """Configs, then OpenCreator's own files, Kalico and the MCU firmware.
+        Kalico and the MCU firmware go ahead even when a config didn't merge:
+        Klipper breaks when they fall out of step, not over a config conflict."""
+        ok = True
+        try:
+            ok = self.apply()
+        except Exception as e:                  # keep going whatever happens
+            ok = False
+            self.log("update failed: %s" % e)
+        self.restart_if_replaced()
+        try:
+            self.sync_kalico()
+        except Exception as e:
+            self.log("Kalico update failed: %s" % e)
+        try:
+            self.sync_mcu()
+        except Exception as e:
+            self.log("MCU firmware update failed: %s" % e)
+        return ok
+
+    def handle_request(self, mode):
+        """OC_UPDATE: one full pass now, in manual or auto, only while idle."""
+        if mode == "off":
+            self.respond("OC_UPDATE: updates are off (updates.conf: mode: off). Set mode: manual "
+                         "or auto to install updates.", error=True)
+            return
+        if self.printing():
+            self.respond("OC_UPDATE: not while printing (or while Moonraker can't confirm the "
+                         "printer is idle). Run it again once the printer is idle.", error=True)
+            return
+        head = self.pending()
+        self.respond("OC_UPDATE: installing OpenCreator %s" % head[:7] if head else
+                     "OC_UPDATE: checking configs, Kalico and MCU firmware")
+        self._conflicted = None                 # asked for: retry a conflicted merge too
+        self._retry.succeeded()                 # and one that failed on the network
+        self._kalico_retry.succeeded()
+        ok = self.update_pass()
+        self._announced = self.pending()
+        if ok:
+            self.respond("OC_UPDATE: done. Restart Klipper to load it; startup files take effect "
+                         "after the next reboot.")
+        else:
+            self.respond("OC_UPDATE: finished with problems; see %s" % (self.log_path or "the updater log"),
+                         error=True)
+
+    def restart_if_replaced(self):
+        """sync_loopscript replaces this file; a new updater must run at once, not
+        after the next reboot (an urgent config fix is only in the new code)."""
+        try:
+            if self._own_started is not None and self._own.is_file() and self._own.read_bytes() != self._own_started:
+                self.log("the updater itself was updated; restarting it")
+                os.execv(sys.executable, [sys.executable, str(self._own)] + sys.argv[1:])
+        except OSError as e:
+            self.log("updater restart failed (%s); the new one runs after a reboot" % e)
+            self._own_started = None
+
+    def tick(self):
+        """One minute's work: an OC_UPDATE request, else what the mode says."""
+        mode = self.mode()
+        if self.take_request():
+            self.handle_request(mode)
+        elif mode == "auto":
+            self.update_pass()
+        elif mode == "manual":
+            self.announce_pending()
+
+    def wait(self, seconds):
+        """Sleep, but come back early for an OC_UPDATE request."""
+        end = time.monotonic() + seconds
+        while time.monotonic() < end:
+            if self.request_file.exists():
+                return
+            time.sleep(min(REQUEST_POLL_S, max(0.0, end - time.monotonic())))
 
     def watch(self):
         self.log("watching %s (checks every 60 s)" % self.repo)
@@ -913,33 +1184,13 @@ class SocUpdater(Updater):
                 break
             except Exception:
                 time.sleep(5)
-        # sync_loopscript replaces this file; a new updater must run at once, not
-        # after the next reboot (an urgent config fix is only in the new code).
-        own = Path(__file__).resolve()
-        started = own.read_bytes() if own.is_file() else None
+        self._own_started = self._own.read_bytes() if self._own.is_file() else None
         while True:
-            # Kalico and the MCU firmware go ahead even when a config didn't merge:
-            # Klipper breaks when they fall out of step, not over a config conflict.
             try:
-                self.apply()
+                self.tick()
             except Exception as e:              # keep watching whatever happens
-                self.log("update failed: %s" % e)
-            try:
-                if started is not None and own.is_file() and own.read_bytes() != started:
-                    self.log("the updater itself was updated; restarting it")
-                    os.execv(sys.executable, [sys.executable, str(own)] + sys.argv[1:])
-            except OSError as e:
-                self.log("updater restart failed (%s); the new one runs after a reboot" % e)
-                started = None
-            try:
-                self.sync_kalico()
-            except Exception as e:
-                self.log("Kalico update failed: %s" % e)
-            try:
-                self.sync_mcu()
-            except Exception as e:
-                self.log("MCU firmware update failed: %s" % e)
-            time.sleep(60)
+                self.log("update check failed: %s" % e)
+            self.wait(60)
 
 
 # ---- tunnel SBC -------------------------------------------------------------------
@@ -962,7 +1213,7 @@ class PiUpdater(Updater):
             return False
         try:
             before = self.git("rev-parse", "HEAD", cwd=self.klipper).strip()
-            self.git("fetch", "--quiet", cwd=self.klipper)
+            self.git("fetch", "--quiet", cwd=self.klipper, timeout=NET_TIMEOUT)
             self.git("merge", "--ff-only", "--quiet", "@{u}", cwd=self.klipper)
             after = self.git("rev-parse", "HEAD", cwd=self.klipper).strip()
         except UpdateError as e:
