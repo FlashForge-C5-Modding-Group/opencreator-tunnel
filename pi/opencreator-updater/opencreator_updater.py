@@ -166,8 +166,12 @@ def history_key(data: bytes) -> bytes:
 def jinja_error(data: bytes) -> str | None:
     """The first jinja syntax error in any gcode_macro's gcode block, or None.
     The same parser klipper uses (variable delimiter '{'), so what passes here
-    loads there."""
-    import jinja2
+    loads there. None without jinja2: a tunnel SBC's system python3 may lack it,
+    and the merge then goes ahead unchecked, as before the check existed."""
+    try:
+        import jinja2
+    except ImportError:
+        return None
     env = jinja2.Environment("{%", "%}", "{", "}")
     text = data.decode("utf-8", "replace")
     for m in re.finditer(r"(?ms)^\[gcode_macro ([^\]]+)\]\n(?:(?!^\[).)*?^gcode:\n((?:(?!^\[).)*)",
