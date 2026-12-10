@@ -46,6 +46,33 @@ URGENT = re.compile(rb"(^|\s)--urgent([ \t]+-nover)?[ \t]*$", re.M)
 MOONRAKER = "http://127.0.0.1:7125"
 # oc_plugin.py (the plugin manager) adds this to printer.cfg; no template has it.
 PLUGIN_INCLUDE = b"[include plugins/*.cfg]"
+# Print states where Kalico and MCU updates may run (with every heater off).
+IDLE_STATES = ("standby", "complete", "cancelled", "error")
+# Configs Klippy rewrites while it runs (save_variables): not a hand fix of a
+# conflict, so they don't re-run a conflicted merge (nor wake the watcher).
+KLIPPY_WRITTEN = ("c5_misc_variables.cfg",)
+# Network git on the SoC (256 MB units have ~76-115 MB free and no swap): small
+# caches and one thread, so a fetch that has to check many objects stays small,
+# and a data limit, so one that still grows fails at once instead of making the
+# kernel evict Klippy's code for minutes. A --depth 1 fetch needs ~9 MB.
+GIT_LOWMEM = ("-c", "pack.threads=1", "-c", "core.deltaBaseCacheLimit=4m",
+              "-c", "core.packedGitWindowSize=4m", "-c", "core.packedGitLimit=32m",
+              "-c", "core.bigFileThreshold=4m", "-c", "gc.auto=0", "-c", "maintenance.auto=false")
+GIT_DATA_LIMIT = 64 << 20
+
+
+def _lowmem_child():
+    """In a network git child, before exec: the data limit, a low priority,
+    and the kernel's OOM killer picks it before Klippy or Moonraker."""
+    import resource
+    resource.setrlimit(resource.RLIMIT_DATA, (GIT_DATA_LIMIT, GIT_DATA_LIMIT))
+    os.nice(10)
+    try:
+        with open("/proc/self/oom_score_adj", "w") as f:
+            f.write("1000")
+    except OSError:
+        pass
+
 
 # printer SoC
 OCDIR = Path("/usr/data/opencreator")
@@ -296,6 +323,8 @@ class Updater:
         self._transient = False
         self._retry = Backoff()     # a merge that failed on the network
         self._again = False         # something was put off; check again in a minute
+        self._busy = False          # put off for a print or a hot heater (the watcher can check that itself)
+        self.git_caps = False       # SoC: memory caps on network git (SocUpdater)
 
     # ---- plumbing -------------------------------------------------------------
     def log(self, msg):
@@ -308,12 +337,18 @@ class Updater:
 
     def git(self, *args, cwd=None, check=True, timeout=None) -> bytes:
         """timeout: for commands that use the network. git and the helpers it
-        starts (git-remote-https) are stopped together when it runs out."""
+        starts (git-remote-https) are stopped together when it runs out. With
+        git_caps (256 MB printers), a network git also gets small caches, a data
+        limit, a low priority and the first place in line for the OOM killer,
+        so a fetch that grows fails in seconds instead of freezing Klippy."""
         env = dict(os.environ, GIT_TERMINAL_PROMPT="0")
         env["PATH"] = env.get("PATH", "") + ":/opt/bin"
-        p = subprocess.Popen(["git"] + list(args), cwd=str(cwd or self.repo), env=env,
+        caps = self.git_caps and timeout is not None
+        argv = ["git"] + (list(GIT_LOWMEM) if caps else []) + list(args)
+        p = subprocess.Popen(argv, cwd=str(cwd or self.repo), env=env,
                              stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-                             start_new_session=timeout is not None)
+                             start_new_session=timeout is not None,
+                             preexec_fn=_lowmem_child if caps else None)
         try:
             out, err = p.communicate(timeout=timeout)
         except subprocess.TimeoutExpired:
@@ -338,21 +373,29 @@ class Updater:
             return json.load(r)
 
     def printing(self) -> bool:
-        """True unless Moonraker confirms an idle print state.
+        """True unless Moonraker confirms an idle print state with every heater
+        off (a heater that's on is what turns a host stall into an MCU shutdown).
 
         A status failure must never authorize a Kalico or MCU update: Klippy may
         still be printing while Moonraker is unavailable.
         """
         try:
-            st = self.api("/printer/objects/query?print_stats=state", timeout=5)
-            state = st["result"]["status"]["print_stats"]["state"]
+            st = self.api("/printer/objects/query?print_stats=state&heaters=available_heaters",
+                          timeout=5)["result"]["status"]
+            state = st["print_stats"]["state"]
+            heaters = (st.get("heaters") or {}).get("available_heaters") or []
+            hot = []
+            if heaters and state in IDLE_STATES:
+                q = "&".join(h.replace(" ", "%20") + "=target" for h in heaters)
+                targets = self.api("/printer/objects/query?" + q, timeout=5)["result"]["status"]
+                hot = [h for h in heaters if float((targets.get(h) or {}).get("target") or 0) > 0]
         except Exception as exc:
             self.log("printer status unavailable (%s); deferring updates" % exc)
             self._again = True
             return True
-        if state in ("standby", "complete", "cancelled", "error"):
+        if state in IDLE_STATES and not hot:
             return False
-        self._again = True
+        self._again = self._busy = True
         return True
 
     # ---- config merge ---------------------------------------------------------
@@ -674,6 +717,7 @@ class SocUpdater(Updater):
                  state_file=STATE_FILE, **kw):
         kw.setdefault("model_detect", detect_machine)
         super().__init__(config_dir, clone, "fs/usr/data/config", log_path=log_path, **kw)
+        self.git_caps = True
         self.ocdir = Path(ocdir)
         self.state_file = Path(state_file)
         # uptime, not monotonic: a retry time outlives the process (STATE_FILE)
@@ -850,6 +894,8 @@ class SocUpdater(Updater):
         """What a conflicted merge depends on: the live configs and their bases."""
         state = []
         for p in sorted(self.config.rglob("*.cfg")):    # the bases are under it too
+            if p.name in KLIPPY_WRITTEN:                # rewritten by Klippy, not a fix to a conflict
+                continue
             try:
                 st = p.stat()
                 state.append((str(p), st.st_size, st.st_mtime_ns))
@@ -954,10 +1000,21 @@ class SocUpdater(Updater):
             self.log("Kalico: %s, left as it is" % ("not on a branch" if branch == "HEAD" else "has local changes"))
             write_atomic(record, (head + "\n").encode())
             return
+        locks = [n for n in ("index.lock", "shallow.lock") if (self.klipper / ".git" / n).exists()]
+        if locks:
+            # Moonraker's update manager works on the same checkout: one git at a time.
+            self.log("Kalico: %s present (another git at work); trying again later" % ", ".join(locks))
+            self._again = True
+            return
         try:
             before = self.git("rev-parse", "HEAD", cwd=self.klipper).decode().strip()
-            self.git("fetch", "--quiet", "--depth", "1", "origin", branch, cwd=self.klipper,
-                     timeout=NET_TIMEOUT)
+            try:
+                self.git("fetch", "--quiet", "--depth", "1", "origin", branch, cwd=self.klipper,
+                         timeout=NET_TIMEOUT)
+            finally:
+                # A killed or failed fetch leaves its half-received pack behind (23 MB each)
+                for tmp in (self.klipper / ".git" / "objects" / "pack").glob("tmp_*"):
+                    tmp.unlink(missing_ok=True)
             after = self.git("rev-parse", "FETCH_HEAD", cwd=self.klipper).decode().strip()
             if after != before:
                 self.git("reset", "--quiet", "--hard", "FETCH_HEAD", cwd=self.klipper)
@@ -1210,8 +1267,9 @@ class SocUpdater(Updater):
                          "or auto to install updates.", error=True)
             return
         if self.printing():
-            self.respond("OC_UPDATE: not while printing (or while Moonraker can't confirm the "
-                         "printer is idle). Run it again once the printer is idle.", error=True)
+            self.respond("OC_UPDATE: not while printing or with a heater on (or while Moonraker "
+                         "can't confirm the printer is idle). Run it again once the printer is idle "
+                         "and cool.", error=True)
             return
         head = self.pending()
         self.respond("OC_UPDATE: installing OpenCreator %s" % head[:7] if head else
@@ -1259,6 +1317,9 @@ class SocUpdater(Updater):
         s = {"boot": boot_id(), "mode": self._mode, "announced": self._announced,
              "restarted_for": self._restarted_for, "conflicted": self._conflicted,
              "retry": self._retry.dump(), "kalico_retry": self._kalico_retry.dump(),
+             # busy: put off for a print, so the watcher waits for one to end
+             # (a curl, not 17 MB of Python every minute)
+             "busy": self._busy,
              "due": int(min(due)) + 1 if due else None}
         write_atomic(self.state_file, json.dumps(s).encode())
 
@@ -1267,7 +1328,7 @@ class SocUpdater(Updater):
         starts Python only when something this acts on changed or a put-off step
         is due, so the updater isn't resident on 256 MB printers."""
         self.load_state()
-        self._again = False
+        self._again = self._busy = False
         try:
             self.tick()
         except Exception as e:                  # the watcher keeps going whatever happens
