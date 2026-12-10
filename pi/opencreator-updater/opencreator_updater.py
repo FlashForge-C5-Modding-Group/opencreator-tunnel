@@ -83,7 +83,11 @@ mode: auto
 """
 # OC_UPDATE (commands/oc-update) leaves this; in /tmp, so it doesn't outlive a reboot.
 UPDATE_REQUEST = Path("/tmp/opencreator-update.request")
-REQUEST_POLL_S = 2
+# What one check (soc --tick) leaves for the next: backoffs, the last conflict,
+# what was announced, and "due", the /proc/uptime second the shell watcher
+# (99-opencreator-updater.sh) should run a check even if nothing changed.
+STATE_FILE = Path("/tmp/opencreator-updater.state")
+WATCHER = Path(__file__).resolve().parent / "scripts" / "99-opencreator-updater.sh"
 
 # MCU firmware the SoC updater keeps the boards on: hex file -> Klipper mcu name
 MCU_FIRMWARE_DIR = "mcu-firmware"
@@ -235,9 +239,38 @@ class Backoff:
     def succeeded(self):
         self.key = None
 
+    def dump(self):
+        return [self.key, self.at, self.delay]
+
+    def restore(self, saved):
+        if saved:
+            self.key, self.at, self.delay = _tuples(saved[0]), saved[1], saved[2]
+
 
 def minutes(seconds) -> str:
     return "%d min" % (seconds // 60) if seconds < 3600 else "%g h" % (seconds / 3600)
+
+
+def uptime() -> float:
+    """Seconds since boot: the clock the shell watcher reads too (/proc/uptime)."""
+    try:
+        with open("/proc/uptime") as f:
+            return float(f.read().split()[0])
+    except (OSError, ValueError, IndexError):
+        return time.monotonic()
+
+
+def boot_id() -> str:
+    try:
+        with open("/proc/sys/kernel/random/boot_id") as f:
+            return f.read().strip()
+    except OSError:
+        return ""
+
+
+def _tuples(value):
+    """JSON lists back into the tuples they were saved from."""
+    return tuple(_tuples(v) for v in value) if isinstance(value, list) else value
 
 
 class Updater:
@@ -262,6 +295,7 @@ class Updater:
         self._conflicted = None     # (head, config state) of the last conflicted merge
         self._transient = False
         self._retry = Backoff()     # a merge that failed on the network
+        self._again = False         # something was put off; check again in a minute
 
     # ---- plumbing -------------------------------------------------------------
     def log(self, msg):
@@ -312,10 +346,14 @@ class Updater:
         try:
             st = self.api("/printer/objects/query?print_stats=state", timeout=5)
             state = st["result"]["status"]["print_stats"]["state"]
-            return state not in ("standby", "complete", "cancelled", "error")
         except Exception as exc:
             self.log("printer status unavailable (%s); deferring updates" % exc)
+            self._again = True
             return True
+        if state in ("standby", "complete", "cancelled", "error"):
+            return False
+        self._again = True
+        return True
 
     # ---- config merge ---------------------------------------------------------
     def templates(self, template_dir: Path):
@@ -632,11 +670,15 @@ class SocUpdater(Updater):
     """The printer: watch the opencreator-fs checkout (Moonraker's
     [update_manager opencreator] updates it), apply each new commit."""
 
-    def __init__(self, config_dir=SOC_CONFIG, clone=SOC_CLONE, ocdir=OCDIR, log_path=SOC_LOG, **kw):
+    def __init__(self, config_dir=SOC_CONFIG, clone=SOC_CLONE, ocdir=OCDIR, log_path=SOC_LOG,
+                 state_file=STATE_FILE, **kw):
         kw.setdefault("model_detect", detect_machine)
         super().__init__(config_dir, clone, "fs/usr/data/config", log_path=log_path, **kw)
         self.ocdir = Path(ocdir)
-        self._kalico_retry = Backoff()
+        self.state_file = Path(state_file)
+        # uptime, not monotonic: a retry time outlives the process (STATE_FILE)
+        self._retry = Backoff(uptime)
+        self._kalico_retry = Backoff(uptime)
         self.loopscript_applied = self.ocdir / ".loopscript-commit"
         self.nginx = NGINX_CONF_D
         self.grumpyscreen = GRUMPYSCREEN_DIR
@@ -653,8 +695,6 @@ class SocUpdater(Updater):
         self.request_file = UPDATE_REQUEST
         self._mode = None           # the last mode read, to log changes once
         self._announced = None      # the commit last reported as waiting for OC_UPDATE
-        self._own = Path(__file__).resolve()
-        self._own_started = None    # this file as watch() started it, set by watch()
 
     def ensure_clone(self) -> bool:
         if (self.repo / ".git").is_dir():
@@ -670,6 +710,7 @@ class SocUpdater(Updater):
         except UpdateError as e:
             self.log("no opencreator-fs checkout and cloning failed (%s); retrying later" % e)
             shutil.rmtree(self.repo, ignore_errors=True)
+            self._again = True
             return False
 
     def install_login(self):
@@ -829,6 +870,7 @@ class SocUpdater(Updater):
             head = self.head()
         except UpdateError as e:
             self.log("can't read the opencreator-fs checkout: %s" % e)
+            self._again = True
             return False
         if loopscript:
             recorded = self._read(self.loopscript_applied)
@@ -1147,15 +1189,17 @@ class SocUpdater(Updater):
             ok = self.apply()
         except Exception as e:                  # keep going whatever happens
             ok = False
+            self._again = True
             self.log("update failed: %s" % e)
-        self.restart_if_replaced()
         try:
             self.sync_kalico()
         except Exception as e:
+            self._again = True
             self.log("Kalico update failed: %s" % e)
         try:
             self.sync_mcu()
         except Exception as e:
+            self._again = True
             self.log("MCU firmware update failed: %s" % e)
         return ok
 
@@ -1184,17 +1228,6 @@ class SocUpdater(Updater):
             self.respond("OC_UPDATE: finished with problems; see %s" % (self.log_path or "the updater log"),
                          error=True)
 
-    def restart_if_replaced(self):
-        """sync_loopscript replaces this file; a new updater must run at once, not
-        after the next reboot (an urgent config fix is only in the new code)."""
-        try:
-            if self._own_started is not None and self._own.is_file() and self._own.read_bytes() != self._own_started:
-                self.log("the updater itself was updated; restarting it")
-                os.execv(sys.executable, [sys.executable, str(self._own)] + sys.argv[1:])
-        except OSError as e:
-            self.log("updater restart failed (%s); the new one runs after a reboot" % e)
-            self._own_started = None
-
     def tick(self):
         """One minute's work: an OC_UPDATE request, else what the mode says."""
         mode = self.mode()
@@ -1205,29 +1238,42 @@ class SocUpdater(Updater):
         elif mode == "manual":
             self.announce_pending()
 
-    def wait(self, seconds):
-        """Sleep, but come back early for an OC_UPDATE request."""
-        end = time.monotonic() + seconds
-        while time.monotonic() < end:
-            if self.request_file.exists():
-                return
-            time.sleep(min(REQUEST_POLL_S, max(0.0, end - time.monotonic())))
+    def load_state(self):
+        try:
+            s = json.loads(self.state_file.read_text())
+        except (OSError, ValueError):
+            return
+        if not isinstance(s, dict) or s.get("boot") != boot_id():
+            return                              # an earlier boot's /proc/uptime times
+        self._mode, self._announced = s.get("mode"), s.get("announced")
+        self._restarted_for, self._conflicted = s.get("restarted_for"), _tuples(s.get("conflicted"))
+        self._retry.restore(s.get("retry"))
+        self._kalico_retry.restore(s.get("kalico_retry"))
 
-    def watch(self):
-        self.log("watching %s (checks every 60 s)" % self.repo)
-        for _ in range(120):                    # Moonraker up, so a restart can reach it
-            try:
-                self.api("/server/info", timeout=5)
-                break
-            except Exception:
-                time.sleep(5)
-        self._own_started = self._own.read_bytes() if self._own.is_file() else None
-        while True:
-            try:
-                self.tick()
-            except Exception as e:              # keep watching whatever happens
-                self.log("update check failed: %s" % e)
-            self.wait(60)
+    def save_state(self):
+        now = uptime()
+        # A retry time already past had its chance this check: it isn't due again.
+        due = [b.at for b in (self._retry, self._kalico_retry) if b.key is not None and b.at > now]
+        if self._again:
+            due.append(now + 60)
+        s = {"boot": boot_id(), "mode": self._mode, "announced": self._announced,
+             "restarted_for": self._restarted_for, "conflicted": self._conflicted,
+             "retry": self._retry.dump(), "kalico_retry": self._kalico_retry.dump(),
+             "due": int(min(due)) + 1 if due else None}
+        write_atomic(self.state_file, json.dumps(s).encode())
+
+    def run_tick(self):
+        """One check for the shell watcher (99-opencreator-updater.sh), which
+        starts Python only when something this acts on changed or a put-off step
+        is due, so the updater isn't resident on 256 MB printers."""
+        self.load_state()
+        self._again = False
+        try:
+            self.tick()
+        except Exception as e:                  # the watcher keeps going whatever happens
+            self._again = True
+            self.log("update check failed: %s" % e)
+        self.save_state()
 
 
 # ---- tunnel SBC -------------------------------------------------------------------
@@ -1291,6 +1337,8 @@ def main(argv=None):
     ap.add_argument("--no-kalico", action="store_true", help="soc --once: don't update Kalico")
     ap.add_argument("--tunneled", action="store_true",
                     help="soc: a tunneled printer, update OpenCreator's own folders only")
+    ap.add_argument("--tick", action="store_true",
+                    help="soc: one check, as the watcher (99-opencreator-updater.sh) runs it")
     a = ap.parse_args(argv)
     if a.where == "pi":
         return PiUpdater(config_dir=a.config_dir, repo=a.repo).run(restart=not a.no_restart)
@@ -1306,8 +1354,12 @@ def main(argv=None):
         if not a.config_dir and not a.no_mcu:
             u.sync_mcu()
         return 0
-    u.watch()
-    return 0
+    if a.tick:
+        u.run_tick()
+        return 0
+    # "soc" alone: the watcher is the shell loop. Updaters from before it run
+    # this file this way after an update replaced it, so hand over to the loop.
+    os.execv("/bin/sh", ["sh", str(WATCHER)])
 
 
 if __name__ == "__main__":
