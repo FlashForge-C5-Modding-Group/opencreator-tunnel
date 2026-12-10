@@ -32,7 +32,10 @@ are commented out in `pi/config/printer.cfg`). Keep them after
 `printer.base.cfg`, which includes `AFC/AFC.cfg`, to wrap AFC's `M109`.
 
 1. Copy `pi/kalico/printer.kalico_mpc.cfg` into `~/printer_data/config/`;
-   it enables MPC on all four hotends. Never install it on stock Klipper.
+   it enables MPC on all four hotends with `heater_power: 36`. Never install
+   it on stock Klipper. If an older copy says `heater_power: 50`, change all
+   four to 36 and recalibrate (step 3): saved MPC values scale with it. See
+   [heater power](../../../opencreator-fs/config-docs/CREATOR5_MPC.md#heater-power).
 2. Remove each extruder's `control = pid` from `printer.cfg`'s `SAVE_CONFIG`
    block, since saved values override includes.
 3. Restart and run `C5_MPC_CALIBRATE` (all tools) or
