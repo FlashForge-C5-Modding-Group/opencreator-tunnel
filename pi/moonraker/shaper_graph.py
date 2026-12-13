@@ -1,5 +1,9 @@
 #!/usr/bin/env python3
 # Draws a SHAPER_CALIBRATE result (its /tmp/calibration_data_<axis>_<name>.csv)
+# the way Klipper's calibrate_shaper.py does, without matplotlib (the
+# printer's Python has none): Pillow draws it and Kalico's own
+# shaper_calibrate works out each shaper's vibrations, smoothing and max
+# accel. Run with Klipper's Python (numpy); Pillow comes from Moonraker's.
 import argparse
 import csv
 import glob
