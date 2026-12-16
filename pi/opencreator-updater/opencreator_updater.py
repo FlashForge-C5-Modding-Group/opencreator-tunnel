@@ -477,9 +477,11 @@ class Updater:
         """Returns (changed, conflicts). urgent: a file that would conflict takes
         the template instead, its SAVE_CONFIG block kept and the user's copy
         saved as <file>.mine. force_files: template-relative config names whose
-        updates replace the live file even when a merge would succeed."""
+        updates replace the live file even when a merge would succeed; "*"
+        forces every template."""
         changed, conflicts = False, []
         force_files = set(force_files or ())
+        force_all = "*" in force_files
         migration = self._read(self.merge_version) != MERGE_VERSION
         templates = self.templates(template_dir)
         if not templates:
@@ -495,7 +497,8 @@ class Updater:
                     self.log("%s: new" % name)
                     changed = True
                     continue
-                if not migration and base.is_file() and base.read_bytes() == tmpl:
+                force = force_all or name in force_files
+                if not force and not migration and base.is_file() and base.read_bytes() == tmpl:
                     continue                                    # unchanged
                 live_data = live.read_bytes()
                 tmpl_n, live_n = normalize(tmpl), normalize(live_data)
@@ -505,9 +508,11 @@ class Updater:
                         write_atomic(base, tmpl)
                         self.log("%s: current config, baseline synchronized" % name)
                     continue
-                if name in force_files:
+                if force:
                     self.take_update(name, live, live_data, base, tmpl,
-                                     "forced commit", label="FORCE")
+                                     "forced defaults" if force_all else "forced commit",
+                                     label="FORCE")
+                    live.with_name(live.name + ".conflict").unlink(missing_ok=True)
                     changed = True
                     continue
                 merge_base = base.read_bytes() if base.is_file() else None
@@ -664,9 +669,10 @@ class Updater:
             return False
 
     def force_files(self, commits):
-        """Template-relative config files changed by the given commit hashes.
-        Only commits in the unapplied range are considered; already applied
-        commits are ignored. Raises UpdateError for a bad commit/history."""
+        """Template-relative config files changed by the given commit hashes, or
+        {"*"} for every template when a spec is all/defaults. Only commits in
+        the unapplied range are considered; already applied commits are ignored.
+        Raises UpdateError for a bad commit/history."""
         files = set()
         if not commits:
             return files
@@ -675,6 +681,9 @@ class Updater:
         prefix = self.template_rel.rstrip("/") + "/"
         for spec in commits:
             spec = spec.strip()
+            if spec.lower() in ("all", "defaults", "default"):
+                files.add("*")
+                continue
             if not re.fullmatch(r"[0-9a-fA-F]{4,40}", spec):
                 raise UpdateError("invalid commit hash: %r" % spec)
             sha = self.git("rev-parse", "--verify", spec + "^{commit}",
@@ -993,7 +1002,8 @@ class SocUpdater(Updater):
             if urgent:
                 self.log("urgent update: configs that conflict take the update (your copy is kept as .mine)")
             if force_files:
-                self.log("forced overwrite for configs: %s" % ", ".join(sorted(force_files)))
+                self.log("forced overwrite for configs: %s" % (
+                    "all defaults" if "*" in force_files else ", ".join(sorted(force_files))))
             changed, conflicts = self.merge_configs(
                 self.repo / self.template_rel, urgent=urgent, force_files=force_files)
             self.record_success(conflicts, head)
@@ -1469,7 +1479,7 @@ def main(argv=None):
     ap.add_argument("--tick", action="store_true",
                     help="soc: one check, as the watcher (99-opencreator-updater.sh) runs it")
     ap.add_argument("--force-commit", action="append", default=[], metavar="COMMIT",
-                    help="force-overwrite the config files changed by COMMIT (repeatable)")
+                    help="force-overwrite the configs changed by COMMIT, or all for every config (repeatable)")
     a = ap.parse_args(argv)
     if a.where == "pi":
         try:
