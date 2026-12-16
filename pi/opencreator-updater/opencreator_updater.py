@@ -473,11 +473,13 @@ class Updater:
             return -1, r.stderr
         return r.returncode, r.stdout
 
-    def merge_configs(self, template_dir: Path, urgent=False):
+    def merge_configs(self, template_dir: Path, urgent=False, force_files=()):
         """Returns (changed, conflicts). urgent: a file that would conflict takes
         the template instead, its SAVE_CONFIG block kept and the user's copy
-        saved as <file>.mine."""
+        saved as <file>.mine. force_files: template-relative config names whose
+        updates replace the live file even when a merge would succeed."""
         changed, conflicts = False, []
+        force_files = set(force_files or ())
         migration = self._read(self.merge_version) != MERGE_VERSION
         templates = self.templates(template_dir)
         if not templates:
@@ -502,6 +504,11 @@ class Updater:
                     if not base.is_file() or base.read_bytes() != tmpl:
                         write_atomic(base, tmpl)
                         self.log("%s: current config, baseline synchronized" % name)
+                    continue
+                if name in force_files:
+                    self.take_update(name, live, live_data, base, tmpl,
+                                     "forced commit", label="FORCE")
+                    changed = True
                     continue
                 merge_base = base.read_bytes() if base.is_file() else None
                 if merge_base is None or migration:
@@ -563,7 +570,8 @@ class Updater:
             changed = True
         return changed, conflicts
 
-    def take_update(self, name, live: Path, live_data: bytes, base: Path, tmpl: bytes, why: str):
+    def take_update(self, name, live: Path, live_data: bytes, base: Path, tmpl: bytes, why: str,
+                    label="URGENT"):
         """An urgent update over a conflict: the template, with the live file's
         SAVE_CONFIG block, replaces the live file; the user's copy is <file>.mine."""
         mine = live.with_name(live.name + ".mine")
@@ -576,8 +584,8 @@ class Updater:
             # gives way to the printer's calibration: one block, not two.
             new = normalize(tmpl).rstrip(b"\n") + b"\n\n" + data[m.start():]
         self.publish(name, live, new, base, tmpl)
-        self.log("%s: URGENT update -- %s; took the update, your copy is %s"
-                 % (name, why, mine.name))
+        self.log("%s: %s update -- %s; took the update, your copy is %s"
+                 % (name, label, why, mine.name))
 
     def repair_save_config(self):
         """A live config with more than one SAVE_CONFIG block keeps the last one.
@@ -654,6 +662,46 @@ class Updater:
             return bool(URGENT.search(self.git("log", "-1", "--format=%B", "HEAD")))
         except (UpdateError, OSError):
             return False
+
+    def force_files(self, commits):
+        """Template-relative config files changed by the given commit hashes.
+        Only commits in the unapplied range are considered; already applied
+        commits are ignored. Raises UpdateError for a bad commit/history."""
+        files = set()
+        if not commits:
+            return files
+        head = self.head()
+        applied = self._read(self.applied)
+        prefix = self.template_rel.rstrip("/") + "/"
+        for spec in commits:
+            spec = spec.strip()
+            if not re.fullmatch(r"[0-9a-fA-F]{4,40}", spec):
+                raise UpdateError("invalid commit hash: %r" % spec)
+            sha = self.git("rev-parse", "--verify", spec + "^{commit}",
+                           cwd=self.repo).decode().strip()
+            try:
+                self.git("merge-base", "--is-ancestor", sha, head, cwd=self.repo)
+            except UpdateError:
+                raise UpdateError("commit %s is not in the downloaded history" % spec)
+            if applied:
+                try:
+                    self.git("merge-base", "--is-ancestor", sha, applied, cwd=self.repo)
+                    self.log("commit %s is already applied; ignoring force" % spec)
+                    continue
+                except UpdateError:
+                    pass
+            try:
+                parent = self.git("rev-parse", "--verify", sha + "^",
+                                  cwd=self.repo).decode().strip()
+            except UpdateError:
+                raise UpdateError("commit %s has no parent in this checkout "
+                                  "(shallow history?)" % spec)
+            changed = self.git("diff", "--name-only", "-z", parent, sha,
+                               cwd=self.repo)
+            for rel in changed.decode("utf-8", "replace").split("\0"):
+                if rel.startswith(prefix):
+                    files.add(rel[len(prefix):])
+        return files
 
     @staticmethod
     def _read(path: Path) -> str:
@@ -908,10 +956,12 @@ class SocUpdater(Updater):
         if path.is_file():
             os.chmod(str(path), mode)
 
-    def apply(self, restart=True, loopscript=True) -> bool:
+    def apply(self, restart=True, loopscript=True, force_commits=(), force_files=None) -> bool:
         """False when something failed (no checkout, a config conflict)."""
         if not self.ensure_clone():
             return False
+        if force_files is None:
+            force_files = self.force_files(force_commits) if force_commits else ()
         try:
             head = self.head()
         except UpdateError as e:
@@ -942,7 +992,10 @@ class SocUpdater(Updater):
             urgent = self.urgent()
             if urgent:
                 self.log("urgent update: configs that conflict take the update (your copy is kept as .mine)")
-            changed, conflicts = self.merge_configs(self.repo / self.template_rel, urgent=urgent)
+            if force_files:
+                self.log("forced overwrite for configs: %s" % ", ".join(sorted(force_files)))
+            changed, conflicts = self.merge_configs(
+                self.repo / self.template_rel, urgent=urgent, force_files=force_files)
             self.record_success(conflicts, head)
         finally:
             self.cleanup()
@@ -1203,16 +1256,19 @@ class SocUpdater(Updater):
             self._mode = mode
         return mode
 
-    def take_request(self) -> bool:
-        """True once for each OC_UPDATE."""
+    def take_request(self):
+        """(requested, commits) once for each OC_UPDATE. The request file's
+        first line is the timestamp; following lines are forced commit hashes."""
         try:
+            text = self.request_file.read_text(errors="replace")
             self.request_file.unlink()
-            return True
         except FileNotFoundError:
-            return False
+            return False, []
         except OSError as e:
             self.log("can't clear the update request %s (%s)" % (self.request_file, e))
-            return False
+            return False, []
+        commits = [line.strip() for line in text.splitlines()[1:] if line.strip()]
+        return True, commits
 
     def pending(self):
         """The checkout's commit when it hasn't been fully applied, else None.
@@ -1237,13 +1293,13 @@ class SocUpdater(Updater):
         self.respond("OpenCreator update %s is downloaded but not fully installed (updates.conf: "
                      "mode: manual). Run OC_UPDATE to install it." % head[:7])
 
-    def update_pass(self):
+    def update_pass(self, force_files=()):
         """Configs, then OpenCreator's own files, Kalico and the MCU firmware.
         Kalico and the MCU firmware go ahead even when a config didn't merge:
         Klipper breaks when they fall out of step, not over a config conflict."""
         ok = True
         try:
-            ok = self.apply()
+            ok = self.apply(force_files=force_files) if force_files else self.apply()
         except Exception as e:                  # keep going whatever happens
             ok = False
             self._again = True
@@ -1260,7 +1316,7 @@ class SocUpdater(Updater):
             self.log("MCU firmware update failed: %s" % e)
         return ok
 
-    def handle_request(self, mode):
+    def handle_request(self, mode, force_commits=()):
         """OC_UPDATE: one full pass now, in manual or auto, only while idle."""
         if mode == "off":
             self.respond("OC_UPDATE: updates are off (updates.conf: mode: off). Set mode: manual "
@@ -1271,13 +1327,23 @@ class SocUpdater(Updater):
                          "can't confirm the printer is idle). Run it again once the printer is idle "
                          "and cool.", error=True)
             return
+        force_files = ()
+        if force_commits:
+            try:
+                force_files = self.force_files(force_commits)
+            except (UpdateError, OSError) as e:
+                self.respond("OC_UPDATE: %s" % e, error=True)
+                return
+            if not force_files:
+                self.log("force commits changed no template config files: %s"
+                         % ", ".join(force_commits))
         head = self.pending()
         self.respond("OC_UPDATE: installing OpenCreator %s" % head[:7] if head else
                      "OC_UPDATE: checking configs, Kalico and MCU firmware")
         self._conflicted = None                 # asked for: retry a conflicted merge too
         self._retry.succeeded()                 # and one that failed on the network
         self._kalico_retry.succeeded()
-        ok = self.update_pass()
+        ok = self.update_pass(force_files) if force_files else self.update_pass()
         self._announced = self.pending()
         if ok:
             self.respond("OC_UPDATE: done. Restart Klipper to load it; startup files take effect "
@@ -1289,8 +1355,9 @@ class SocUpdater(Updater):
     def tick(self):
         """One minute's work: an OC_UPDATE request, else what the mode says."""
         mode = self.mode()
-        if self.take_request():
-            self.handle_request(mode)
+        requested, force_commits = self.take_request()
+        if requested:
+            self.handle_request(mode, force_commits)
         elif mode == "auto":
             self.update_pass()
         elif mode == "manual":
@@ -1367,15 +1434,16 @@ class PiUpdater(Updater):
                                   if before != after else "already up to date"))
         return before != after
 
-    def run(self, restart=True):
+    def run(self, restart=True, force_commits=()):
         self.log("OpenCreator Updater: syncing %s from %s" % (self.config, self.repo / self.template_rel))
         try:
             head = self.head()
         except UpdateError:
             head = None
         try:
-            self.repair_save_config()
-            _, conflicts = self.merge_configs(self.repo / self.template_rel, urgent=self.urgent())
+            force_files = self.force_files(force_commits) if force_commits else ()
+            _, conflicts = self.merge_configs(
+                self.repo / self.template_rel, urgent=self.urgent(), force_files=force_files)
             self.record_success(conflicts, head)
         finally:
             self.cleanup()
@@ -1400,16 +1468,30 @@ def main(argv=None):
                     help="soc: a tunneled printer, update OpenCreator's own folders only")
     ap.add_argument("--tick", action="store_true",
                     help="soc: one check, as the watcher (99-opencreator-updater.sh) runs it")
+    ap.add_argument("--force-commit", action="append", default=[], metavar="COMMIT",
+                    help="force-overwrite the config files changed by COMMIT (repeatable)")
     a = ap.parse_args(argv)
     if a.where == "pi":
-        return PiUpdater(config_dir=a.config_dir, repo=a.repo).run(restart=not a.no_restart)
+        try:
+            return PiUpdater(config_dir=a.config_dir, repo=a.repo).run(
+                restart=not a.no_restart, force_commits=a.force_commit)
+        except (UpdateError, OSError) as e:
+            print("opencreator updater: %s" % e, file=sys.stderr)
+            return 1
+    if a.force_commit and not (a.once or a.config_dir):
+        ap.error("--force-commit needs --once or --config-dir")
     kw = {"log_path": None} if a.stdout else {}
     u = SocUpdater(config_dir=Path(a.config_dir) if a.config_dir else SOC_CONFIG,
                    clone=Path(a.repo) if a.repo else SOC_CLONE, **kw)
     if a.tunneled:
         return 0 if u.sync_tunneled() else 1
     if a.once or a.config_dir:
-        u.apply(restart=not a.no_restart, loopscript=not a.no_loopscript and not a.config_dir)
+        try:
+            u.apply(restart=not a.no_restart, loopscript=not a.no_loopscript and not a.config_dir,
+                    force_commits=a.force_commit)
+        except (UpdateError, OSError) as e:
+            print("opencreator updater: %s" % e, file=sys.stderr)
+            return 1
         if not a.config_dir and not a.no_kalico:
             u.sync_kalico()
         if not a.config_dir and not a.no_mcu:
