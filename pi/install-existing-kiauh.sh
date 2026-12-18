@@ -180,10 +180,6 @@ copy_missing() {
     say "added $dest"
 }
 
-# Kalico-only config, copied ahead of the generic template on first install.
-for name in printer.kalico_mpc.cfg; do
-    copy_missing "$PI/kalico/$name" "$CONFIG/$name"
-done
 find "$PI/config" -type f | while IFS= read -r src; do
     rel=${src#"$PI/config/"}
     [ "$rel" = printer.cfg ] && continue

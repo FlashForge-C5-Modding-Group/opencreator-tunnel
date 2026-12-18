@@ -118,7 +118,7 @@ so installs from before the question keep the hardware they had.
 
 Then it sets up the printer:
 
-5. **Config**: if `printer.cfg` doesn't exist yet, it copies in `pi/config` plus `pi/kalico/printer.kalico_mpc.cfg`. An existing config is left alone.
+5. **Config**: if `printer.cfg` doesn't exist yet, it copies in `pi/config`. An existing config is left alone.
 6. **Updater**: installs the OpenCreator updater service.
 7. **Tunnel**: runs `setup-gadget.sh` and starts the services. On a first install, reboot so the USB gadget comes up; Klipper starts after it.
 
@@ -161,7 +161,7 @@ Environment overrides: `TUNNEL_REPO`, `TUNNEL_BRANCH`, `KALICO_REPO`, `KALICO_BR
    other Creator 5 modules; upstream Klipper lacks them.
    Moonraker's update manager may report the fork as unofficial; that is
    cosmetic.
-4. Copy `pi/config/*.cfg` to `~/printer_data/config/` (keep the
+4. Copy `pi/config/` into `~/printer_data/config/` (keep the
    `mainsail.cfg` that KIAUH installed) and restart Klipper.
 
 `setup-gadget.sh` installs `c5-tunnel-gadget.service` (creates the gadget
@@ -335,6 +335,14 @@ pulls Klipper. It doesn't restart Klipper; restart it yourself after an update.
 How the merge works:
 opencreator-fs's `config-docs/UPDATER.md`.
 
+`pi/config` is generated from opencreator-fs's `fs/usr/data/config` by
+`tools/sync_configs.py`, so the normal and tunnel configs stay the same. A GitHub
+Actions workflow runs it hourly and commits when opencreator-fs changed; run it
+by hand after changing opencreator-fs if needed. Don't edit generated files in
+`pi/config` directly: put tunnel-only differences in `tools/sync_configs.py` or
+`tools/config_overlay/` and run the script. `tests/test_config_sync.py` fails
+when the two repos drift.
+
 `pi/opencreator-updater/install.sh` sets up the updater for the checkout it
 is in, wherever that is and whichever user runs it: `opencreator-updater.service`,
 the `moonraker.asvc` entry and the `[update_manager opencreator-updater]`
@@ -385,6 +393,10 @@ restart Moonraker afterwards with `sudo systemctl restart moonraker`.
 
 `printer/test_bridge.py` covers framing, boot-stage wake and the wake rule
 (Linux, uses ptys): `cd printer && python3 -m pytest test_bridge.py`.
+
+Sync the configs from a sibling `opencreator-fs` checkout with
+`python3 tools/sync_configs.py`; `--check` reports drift without writing.
+Tunnel-only config blocks live in `tools/config_overlay/`.
 
 ## License
 

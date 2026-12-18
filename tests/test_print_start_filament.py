@@ -141,6 +141,7 @@ class PrintStartMaterialTests(unittest.TestCase):
              if line.startswith("SET_HEATER_TEMPERATURE")],
             ["SET_HEATER_TEMPERATURE HEATER=extruder TARGET=220.0",
              "SET_HEATER_TEMPERATURE HEATER=extruder TARGET=100.0",
+             "SET_HEATER_TEMPERATURE HEATER=extruder TARGET=100.0",
              "SET_HEATER_TEMPERATURE HEATER=extruder TARGET=220.0"])
         self.assertEqual(
             [line for line in commands if line.startswith("AFC_SELECT_TOOL")],
@@ -149,7 +150,8 @@ class PrintStartMaterialTests(unittest.TestCase):
             [line for line in commands if line.startswith("C5_AUTO_NOZZLE_Z")],
             ["C5_AUTO_NOZZLE_Z T=0 HOTEND=220.0 BED=0.0 FIRST_LAYER_HEIGHT=0.2",
              "C5_AUTO_NOZZLE_Z T=0 HOTEND=220.0 BED=0.0 FIRST_LAYER_HEIGHT=0.2"])
-        self.assertEqual(commands.count("C5_FLOW_CALIBRATION"), 1)
+        # Flow calibration is disabled; only the purge runs
+        self.assertEqual(commands.count("C5_FLOW_CALIBRATION"), 0)
         self.assertEqual(commands.count("C5_TOOL_PURGE"), 1)
 
 
@@ -185,15 +187,17 @@ class PrintStartMappingTests(unittest.TestCase):
         self.assertIn('TOOL="3" HOTEND3="240"', output)
 
 
-def render_runout(name, tool, sensors, temp=220):
+def render_runout(name, tool, sensors, temp=220, commands=(), docked=0):
     printer = {
         "gcode_macro C5_FILAMENT_RUNOUT": {
             "tool": tool, "temp": temp, "load_length": 120, "load_speed": 8,
+            "docked": docked,
         },
         "extruder": {"target": 215.},
         "extruder1": {"target": 216.},
         "extruder2": {"target": 217.},
         "extruder3": {"target": 218.},
+        "gcode": {"commands": {command: {} for command in commands}},
     }
     printer.update(sensors)
     return macro_template(FILAMENT_CONFIG, name).render(
@@ -201,11 +205,14 @@ def render_runout(name, tool, sensors, temp=220):
 
 
 class RunoutWaitTests(unittest.TestCase):
-    def render_runout_macro(self, params, z=10.):
+    def render_runout_macro(self, params, z=10., delay=False):
+        printer = {"extruder1": {"target": 220., "can_extrude": True},
+                   "toolhead": {"position": {"z": z}, "axis_maximum": {"z": 300.}}}
+        if delay:
+            printer["output_pin runout_delay"] = {"value": 1.}
         return macro_template(FILAMENT_CONFIG, "C5_FILAMENT_RUNOUT").render(
-            printer={"extruder1": {"target": 220., "can_extrude": True},
-                     "toolhead": {"position": {"z": z}, "axis_maximum": {"z": 300.}}},
-            params=params, retract_length=100, retract_speed=10)
+            printer=printer, params=params, retract_length=100, retract_speed=10,
+            runout_park_x=125, runout_park_y=125)
 
     def test_runout_without_backup_waits_at_the_bucket(self):
         output = self.render_runout_macro({"TOOL": "1"})
@@ -213,6 +220,19 @@ class RunoutWaitTests(unittest.TestCase):
                         output.index("C5_MOVE_TO_PURGE_BUCKET"))
         self.assertLess(output.index("C5_MOVE_TO_PURGE_BUCKET"),
                         output.index("_OC_RUNOUT_PROMPT"))
+
+    def test_runout_delay_docks_and_centres_the_carriage_before_asking(self):
+        output = self.render_runout_macro({"TOOL": "1"}, delay=True)
+        self.assertNotIn("C5_MOVE_TO_PURGE_BUCKET", output)
+        order = [output.index(step) for step in (
+            "G1 E-100", "C5_TOOL_DOCK", "VARIABLE=docked VALUE=1",
+            "G1 X125 Y125", "_OC_RUNOUT_PROMPT")]
+        self.assertEqual(order, sorted(order))
+
+    def test_runout_delay_still_switches_to_a_backup_tool(self):
+        output = self.render_runout_macro({"TOOL": "1", "TO": "2"}, delay=True)
+        self.assertIn("_OC_RUNOUT_SWITCH TO=2", output)
+        self.assertNotIn("C5_TOOL_DOCK", output)
 
     def test_runout_with_backup_lifts_then_switches_without_pausing(self):
         output = self.render_runout_macro({"TOOL": "1", "TO": "2"})
@@ -228,13 +248,43 @@ class RunoutWaitTests(unittest.TestCase):
         self.assertIn("Load|_OC_RUNOUT_LOAD_CONTINUE|primary", output)
         self.assertNotIn("C5_TOOL_PURGE", output)
 
-    def test_load_purges_at_the_load_speed_then_resumes(self):
+    def test_load_resumes_with_a_purge_at_the_load_speed(self):
         output = render_runout("_OC_RUNOUT_LOAD_CONTINUE", 1, {
             "filament_switch_sensor extruder1_tool_start": {
                 "filament_detected": True},
         })
-        self.assertIn("C5_TOOL_PURGE LENGTH=120 SPEED=8", output)
-        self.assertLess(output.index("C5_TOOL_PURGE"), output.index("RESUME"))
+        # RESUME does the purge and the prime; purging here too would purge twice
+        self.assertIn("RESUME PURGE_LENGTH=120 PURGE_SPEED=8", output)
+        self.assertNotIn("C5_TOOL_PURGE", output)
+        self.assertNotIn("G1 E5", output)
+        self.assertNotIn("AFC_SELECT_TOOL", output)
+
+    def test_load_picks_up_a_docked_tool_before_resuming(self):
+        output = render_runout("_OC_RUNOUT_LOAD_CONTINUE", 1, {
+            "filament_switch_sensor extruder1_tool_start": {
+                "filament_detected": True},
+        }, docked=1)
+        self.assertLess(output.index("TEMPERATURE_WAIT"),
+                        output.index("AFC_SELECT_TOOL TOOL=extruder1"))
+        self.assertLess(output.index("AFC_SELECT_TOOL TOOL=extruder1"),
+                        output.index("RESUME PURGE_LENGTH=120 PURGE_SPEED=8"))
+
+    def test_docked_prompt_says_the_tool_is_docked(self):
+        self.assertIn("T1 is docked", render_runout("_OC_RUNOUT_PROMPT", 1, {}, docked=1))
+        self.assertNotIn("is docked", render_runout("_OC_RUNOUT_PROMPT", 1, {}))
+
+    def test_load_clears_the_new_filament_mark_after_its_purge(self):
+        sensors = {"filament_switch_sensor extruder1_tool_start": {
+            "filament_detected": True}}
+        output = render_runout("_OC_RUNOUT_LOAD_CONTINUE", 1, sensors,
+                               commands=("C5_CLEAR_NEED_PURGE",))
+        # RESUME purges the refill (PURGE_LENGTH), then the mark is cleared
+        self.assertLess(output.index("RESUME PURGE_LENGTH="),
+                        output.index("C5_CLEAR_NEED_PURGE T=1"))
+        # an older Kalico without the command still loads and resumes
+        output = render_runout("_OC_RUNOUT_LOAD_CONTINUE", 1, sensors)
+        self.assertNotIn("C5_CLEAR_NEED_PURGE", output)
+        self.assertIn("RESUME", output)
 
 
 class RunoutFilamentTests(unittest.TestCase):
@@ -273,8 +323,8 @@ class RunoutFilamentTests(unittest.TestCase):
                         output)
                     self.assertIn(
                         "TEMPERATURE_WAIT SENSOR=extruder MINIMUM=218", output)
-                    self.assertIn("C5_TOOL_PURGE LENGTH=120 SPEED=8", output)
-                    self.assertIn("RESUME", output)
+                    self.assertIn("RESUME PURGE_LENGTH=120 PURGE_SPEED=8",
+                                  output)
                     self.assertNotIn("HEATER=extruder0", output)
                     self.assertNotIn("SENSOR=extruder0", output)
                 else:
@@ -334,7 +384,7 @@ class StopMacroMachine:
 
     def __init__(self, attached=None, selected="extruder", current_load=None,
                  homed="xyz", lower_bed=True, sensor_error=None,
-                 cached_tool=None, state="printing", z=245.):
+                 cached_tool=None, state="printing", z=245., park=None):
         self.attached = attached
         self.sensor_error = sensor_error
         self.cached_tool = cached_tool
@@ -349,6 +399,11 @@ class StopMacroMachine:
             # C5_SAVE_BABYSTEP is optional; model a firmware without it.
             "gcode": {"commands": {}},
         }
+        # park=None models a Kalico without the park_carriage_on_end switch.
+        if park is not None:
+            self.status["output_pin park_carriage_on_end"] = {
+                "value": float(park)}
+        self.parked_empty = None
         self.heaters = [220., 215., 210., 205., 60.]
         self.fans = {0: 1., 2: 1., 3: 1.}
         self.messages = []
@@ -453,6 +508,8 @@ class StopMacroMachine:
             position = self.status["toolhead"]["position"]
             position["z"] = position["z"] + z if self.relative else z
             self.z_moves.append(position["z"])
+        elif command == "C5_PARK_CARRIAGE":
+            self.parked_empty = self.attached is None and self.motors_enabled
         elif command == "C5_LOWER_BED":
             self.status["toolhead"]["position"]["z"] = 250.
             self.z_moves.append(250.)
@@ -467,8 +524,32 @@ class StopMacroMachine:
             self.variables[(fields["MACRO"], fields["VARIABLE"])] = fields["VALUE"]
         elif command not in ("M400", "STEPPER_RESONANCE_DAMP_DISABLE",
                              "SET_PAUSE_NEXT_LAYER", "SET_PAUSE_AT_LAYER",
-                             "SET_SKEW"):
+                             "SET_SKEW", "_OC_PRINT_SWITCHES_RESTORE"):
             raise AssertionError("Unmodelled command: %s" % name)
+
+
+class PrintSwitchOverrideTests(unittest.TestCase):
+    def render(self, name, printer, params):
+        lines = macro_template(CONFIG, name).render(printer=printer, params=params)
+        return [line.strip() for line in lines.splitlines() if line.strip()]
+
+    def test_override_sets_the_switch_and_remembers_the_old_value(self):
+        printer = {"output_pin purge_wipe": {"value": 0.},
+                   "output_pin runout_delay": {"value": 1.}}
+        lines = self.render("_OC_PRINT_SWITCHES", printer,
+                            {"PURGE_WIPE": "1", "RUNOUT_DELAY": "1"})
+        self.assertIn("SET_PIN PIN=purge_wipe VALUE=1", lines)
+        # already on: left alone and not restored
+        self.assertFalse(any("PIN=runout_delay" in line for line in lines))
+        self.assertIn("SET_GCODE_VARIABLE MACRO=_OC_PRINT_SWITCHES "
+                      "VARIABLE=restore VALUE=\"'purge_wipe=0'\"", lines)
+
+    def test_print_stop_restores_what_print_start_changed(self):
+        printer = {"gcode_macro _OC_PRINT_SWITCHES":
+                   {"restore": "purge_wipe=0,runout_delay=1"}}
+        lines = self.render("_OC_PRINT_SWITCHES_RESTORE", printer, {})
+        self.assertEqual(lines[:2], ["SET_PIN PIN=purge_wipe VALUE=0",
+                                     "SET_PIN PIN=runout_delay VALUE=1"])
 
 
 class PrintStopTests(unittest.TestCase):
@@ -569,6 +650,49 @@ class PrintStopTests(unittest.TestCase):
         self.assert_cleanup(machine)
         self.assertEqual(machine.z_moves, [250.])
         self.assertEqual(machine.docked, [1])
+
+    def test_park_carriage_on_end_parks_the_empty_carriage_before_motors_off(self):
+        machine = StopMacroMachine(attached=1, selected="extruder1", park=True)
+        machine.execute("C5_PRINT_STOP")
+        self.assert_cleanup(machine)
+        self.assertEqual(machine.docked, [1])
+        self.assertTrue(machine.parked_empty)
+        commands = [c.split()[0] for c in machine.commands]
+        self.assertLess(commands.index("AFC_UNSELECT_TOOL"),
+                        commands.index("C5_PARK_CARRIAGE"))
+        self.assertLess(commands.index("C5_PARK_CARRIAGE"), commands.index("M84"))
+
+    def test_park_off_or_missing_switch_never_parks(self):
+        for park in (False, None):
+            with self.subTest(park=park):
+                machine = StopMacroMachine(attached=0, park=park)
+                machine.execute("C5_PRINT_STOP")
+                self.assert_cleanup(machine)
+                self.assertEqual(machine.docked, [0])
+                self.assertIsNone(machine.parked_empty)
+
+    def test_park_needs_xyz_homed(self):
+        for homed in ("", "xy", "z"):
+            with self.subTest(homed=homed):
+                machine = StopMacroMachine(attached=2, homed=homed, park=True)
+                machine.execute("C5_PRINT_STOP")
+                self.assert_cleanup(machine)
+                self.assertIsNone(machine.parked_empty)
+
+    def test_failed_dock_never_parks(self):
+        machine = StopMacroMachine(
+            sensor_error="Conflicting dock/grab sensors; motion blocked",
+            park=True)
+        with self.assertRaisesRegex(ValueError, "Conflicting dock/grab"):
+            machine.execute("C5_PRINT_STOP")
+        self.assertIsNone(machine.parked_empty)
+
+    def test_cancel_mid_print_parks_but_idle_cancel_does_not(self):
+        for state, parked in (("printing", True), ("standby", None)):
+            with self.subTest(state=state):
+                machine = StopMacroMachine(attached=1, state=state, park=True)
+                machine.execute("CANCEL_PRINT")
+                self.assertEqual(machine.parked_empty, parked)
 
     def test_idle_cancel_does_not_run_stop_motion(self):
         machine = StopMacroMachine(attached=1, state="standby")

@@ -359,10 +359,6 @@ copy_missing() {  # copy_missing SRC_FILE DEST_FILE
         added=$((added + 1))
     fi
 }
-# Kalico's MPC file goes first.
-for f in printer.kalico_mpc.cfg; do
-    copy_missing "$PI/kalico/$f" "$CONFIG/$f"
-done
 for src in $(cd "$PI/config" && find . -type f); do
     copy_missing "$PI/config/$src" "$CONFIG/$src"
 done
