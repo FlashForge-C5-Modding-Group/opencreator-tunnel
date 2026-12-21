@@ -384,7 +384,8 @@ class StopMacroMachine:
 
     def __init__(self, attached=None, selected="extruder", current_load=None,
                  homed="xyz", lower_bed=True, sensor_error=None,
-                 cached_tool=None, state="printing", z=245., park=None):
+                 cached_tool=None, state="printing", z=245., park=None,
+                 dock_on_cancel=None):
         self.attached = attached
         self.sensor_error = sensor_error
         self.cached_tool = cached_tool
@@ -403,6 +404,10 @@ class StopMacroMachine:
         if park is not None:
             self.status["output_pin park_carriage_on_end"] = {
                 "value": float(park)}
+        # dock_on_cancel=None models a Kalico without the switch (default on).
+        if dock_on_cancel is not None:
+            self.status["output_pin dock_on_cancel"] = {
+                "value": float(dock_on_cancel)}
         self.parked_empty = None
         self.heaters = [220., 215., 210., 205., 60.]
         self.fans = {0: 1., 2: 1., 3: 1.}
@@ -459,22 +464,24 @@ class StopMacroMachine:
         def raise_error(message):
             raise ValueError(message)
 
-        if name in self.MACROS:
+        words = name.split()
+        command = words[0]
+        if command in self.MACROS:
+            params = {}
+            for word in words[1:]:
+                if "=" in word:
+                    key, value = word.split("=", 1)
+                    params[key] = value.strip('"')
             # Klipper renders each nested macro when its command executes,
             # but completes that render before executing any of its G-code.
-            rendered = macro_template(CONFIG, name).render(
-                printer=self, params={}, rawparams="",
+            rendered = macro_template(CONFIG, command).render(
+                printer=self, params=params, rawparams="",
                 action_raise_error=raise_error,
                 action_respond_info=lambda text: self.messages.append(text) or "")
             for line in rendered.splitlines():
                 line = line.split("#", 1)[0].strip()
                 if line:
                     self.execute(line)
-            return
-        words = name.split()
-        command = words[0]
-        if command in self.MACROS:
-            self.execute(command)
             return
         self.commands.append(name)
         if command == "CANCEL_PRINT_BASE":
@@ -693,6 +700,34 @@ class PrintStopTests(unittest.TestCase):
                 machine = StopMacroMachine(attached=1, state=state, park=True)
                 machine.execute("CANCEL_PRINT")
                 self.assertEqual(machine.parked_empty, parked)
+
+    def test_cancel_with_dock_on_cancel_off_leaves_the_tool_on_the_head(self):
+        machine = StopMacroMachine(attached=1, selected="extruder1",
+                                   dock_on_cancel=False)
+        machine.execute("CANCEL_PRINT")
+        self.assert_shutdown(machine)
+        self.assertEqual(machine.docked, [])
+        self.assertEqual(machine.afc_unselect_count, 0)
+        self.assertTrue(machine.mapping_reset)
+        self.assertFalse(machine.motors_enabled)
+        self.assertTrue(machine.end_tune_restored)
+
+    def test_cancel_with_dock_on_cancel_on_or_missing_docks(self):
+        for dock_on_cancel in (True, None):
+            with self.subTest(dock_on_cancel=dock_on_cancel):
+                machine = StopMacroMachine(attached=1, selected="extruder1",
+                                           dock_on_cancel=dock_on_cancel)
+                machine.execute("CANCEL_PRINT")
+                self.assert_cleanup(machine)
+                self.assertEqual(machine.docked, [1])
+                self.assertEqual(machine.afc_unselect_count, 1)
+
+    def test_normal_print_stop_ignores_dock_on_cancel_off(self):
+        machine = StopMacroMachine(attached=1, selected="extruder1",
+                                   dock_on_cancel=False)
+        machine.execute("C5_PRINT_STOP")
+        self.assert_cleanup(machine)
+        self.assertEqual(machine.docked, [1])
 
     def test_idle_cancel_does_not_run_stop_motion(self):
         machine = StopMacroMachine(attached=1, state="standby")
