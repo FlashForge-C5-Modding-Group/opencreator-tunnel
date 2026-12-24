@@ -10,6 +10,7 @@
 from __future__ import annotations
 
 import argparse
+import glob
 import hashlib
 import json
 import os
@@ -37,6 +38,9 @@ NET_TIMEOUT = 300
 RETRY_FIRST = 120
 RETRY_MOST = 6 * 3600
 SAVE_CONFIG = re.compile(rb"^#\*# <-* SAVE_CONFIG -*>", re.M)
+# Exactly as Klipper writes it: it ignores a block under any other.
+SAVE_HEADER = ("#*# <---------------------- SAVE_CONFIG ---------------------->\n"
+               "#*# DO NOT EDIT THIS BLOCK OR BELOW. The contents are auto-generated.\n#*#\n")
 # "--urgent" at the end of a line of an opencreator-fs commit message (also
 # "--urgent -nover"): configs that conflict take the update anyway (the user's
 # copy is kept as <file>.mine). For fixes a half-merged config would break,
@@ -613,6 +617,87 @@ class Updater:
             except OSError as e:
                 self.log("%s: SAVE_CONFIG repair failed: %s" % (path.name, e))
 
+    def _config_options(self, path: Path, seen=None) -> dict:
+        """What Klipper reads from a config and its includes, without the
+        SAVE_CONFIG block: {section: set of its options}."""
+        seen = set() if seen is None else seen
+        options = {}
+        if path in seen or not path.is_file():
+            return options
+        seen.add(path)
+        section = None
+        for line in normalize(path.read_bytes()).decode("utf-8", "replace").split("\n"):
+            header = re.match(r"\[([^\]]+)\]", line)
+            if header:
+                section = header.group(1).strip()
+                if section.startswith("include "):
+                    pattern = str(path.parent / section[len("include "):].strip())
+                    for included in sorted(glob.glob(pattern)):
+                        for name, found in self._config_options(Path(included), seen).items():
+                            options.setdefault(name, set()).update(found)
+                    section = None
+                else:
+                    options.setdefault(section, set())
+                continue
+            option = re.match(r"(\w+)\s*[:=]", line)
+            if option and section:
+                options[section].add(option.group(1).lower())
+        return options
+
+    @staticmethod
+    def _saved_options(data: bytes) -> dict:
+        """The SAVE_CONFIG block: {section: {option: value}}."""
+        m = SAVE_CONFIG.search(data)
+        saved, section = {}, None
+        for line in (data[m.start():] if m else b"").decode("utf-8", "replace").split("\n"):
+            header = re.match(r"#\*# \[([^\]]+)\]", line)
+            option = re.match(r"#\*# (\w+)\s*[:=]\s*(.*)", line)
+            if header:
+                section = saved.setdefault(header.group(1).strip(), {})
+            elif option and section is not None:
+                section[option.group(1).lower()] = option.group(2).strip()
+        return saved
+
+    def repair_heater_control(self):
+        """A hotend or bed with no `control` anywhere stops Klipper ("pid_profile:
+        'control' has to be specified"). printer.mpc.cfg had MPC on for a few hours
+        (ba3d2e0), and a printer that saved its calibration then lost its saved
+        `control = pid`, so turning MPC off again (82bb71c) left it with none. PID
+        goes back in the SAVE_CONFIG block, with the template's value for each
+        coefficient that is missing too. A heater set to anything is left alone."""
+        path = self.config / "printer.cfg"
+        try:
+            template = (self.repo / self.template_rel / "printer.cfg").read_bytes().replace(b"\r", b"")
+            live = path.read_bytes()
+            defaults = self._saved_options(template)
+            data = live.replace(b"\r", b"")
+            options, saved = self._config_options(path), self._saved_options(data)
+            text, fixed = data.decode("utf-8", "surrogateescape"), []
+            for heater, values in defaults.items():
+                have = options.get(heater, set()) | set(saved.get(heater, ()))
+                if values.get("control") != "pid" or heater not in options or "control" in have:
+                    continue
+                lines = "".join("#*# %s = %s\n" % (key, values[key])
+                                for key in ("control", "pid_kp", "pid_ki", "pid_kd")
+                                if key in values and key not in have)
+                header = "#*# [%s]\n" % heater
+                if "\n" + header in text:
+                    text = text.replace("\n" + header, "\n" + header + lines, 1)
+                else:
+                    if not SAVE_CONFIG.search(data) and not fixed:
+                        text = text.rstrip("\n") + "\n\n" + SAVE_HEADER
+                    text = text.rstrip("\n") + "\n#*#\n" + header + lines
+                fixed.append(heater)
+            if not fixed:
+                return
+            write_atomic(path.with_name(path.name + ".before-control-fix"), live)
+            write_atomic(path, text.encode("utf-8", "surrogateescape"))
+            self.log("printer.cfg: %s had no heater control, which stops Klipper; set to PID, the old "
+                     "file is printer.cfg.before-control-fix. Restart Klipper, and run C5_PID_CALIBRATE "
+                     "to tune it" % ", ".join(fixed))
+        except OSError as e:
+            self.log("printer.cfg: heater control repair failed: %s" % e)
+
     def ensure_model_file(self) -> bool:
         """printer.base.cfg only gets the Pro hardware through printer.model.cfg.
         Installs from before it existed had that hardware, so they keep it."""
@@ -994,6 +1079,7 @@ class SocUpdater(Updater):
                 self.sync_loopscript()
                 write_atomic(self.loopscript_applied, (head + "\n").encode())
         self.repair_save_config()
+        self.repair_heater_control()
         if self._read(self.applied) == head and self._read(self.merge_version) == MERGE_VERSION:
             return True
         if self._conflicted == (head, self.config_state()):
@@ -1011,6 +1097,7 @@ class SocUpdater(Updater):
                     "all defaults" if "*" in force_files else ", ".join(sorted(force_files))))
             changed, conflicts = self.merge_configs(
                 self.repo / self.template_rel, urgent=urgent, force_files=force_files)
+            self.repair_heater_control()
             self.record_success(conflicts, head)
         finally:
             self.cleanup()
@@ -1459,6 +1546,7 @@ class PiUpdater(Updater):
             force_files = self.force_files(force_commits) if force_commits else ()
             _, conflicts = self.merge_configs(
                 self.repo / self.template_rel, urgent=self.urgent(), force_files=force_files)
+            self.repair_heater_control()
             self.record_success(conflicts, head)
         finally:
             self.cleanup()
