@@ -18,6 +18,9 @@ import time
 import urllib.request
 from concurrent.futures import ThreadPoolExecutor
 
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import oc_link  # noqa: E402
+
 MANIFEST = "opencreator-plugin.json"
 ID_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{1,40}$")
 # Capitals too: a module is named like its config section, and AFC finds its units by "AFC_"
@@ -275,6 +278,9 @@ def load_manifest(root):
         raise PluginError("scripts can have install, update and uninstall")
     for which, rel in scripts.items():
         _inside(root, rel, "scripts %s" % which)
+    port = m.get("link_port")
+    if port is not None and (not isinstance(port, int) or isinstance(port, bool) or not 1024 <= port <= 65535):
+        raise PluginError("link_port is a port number, 1024-65535")
     if m.get("install_on") not in (None, "printer"):
         raise PluginError("install_on can only be printer")
     check_requires(m.setdefault("requires", {}))
@@ -958,7 +964,9 @@ def plugin_env(p, m, root):
     os.makedirs(data, exist_ok=True)
     env.update(OC_PLUGIN_ID=m["id"], OC_PLUGIN_DIR=root, OC_PLUGIN_DATA=data, OC_CONFIG_DIR=p.config,
                OC_KLIPPER_DIR=p.klipper, OC_MOONRAKER_URL=p.url, OC_INSTALL_MODE=p.mode,
-               OC_TUNNELED="1" if p.tunneled else "", PATH=env.get("PATH", "/usr/bin:/bin") + ":/opt/bin")
+               OC_TUNNELED="1" if p.tunneled else "", OC_HOST=p.host,
+               OC_PEER_URL="http://127.0.0.1:%d/peer" % oc_link.PORT if can_link(p) and oc_link.load(p) else "",
+               PATH=env.get("PATH", "/usr/bin:/bin") + ":/opt/bin")
     return env
 
 
@@ -1095,6 +1103,94 @@ def stop_items(p, pid, only=None):
             os.unlink(os.path.join(p.run, fname))
         except OSError:
             pass
+
+
+# ---- the link with the other machine (oc_link.py) ----------------------------------
+
+# Runs like a plugin's startup item; no plugin id can start with "_".
+LINK = {"id": "_link", "startup": [{"name": "server", "exec": "oc-plugin", "type": "service",
+                                    "args": ["link", "--serve"], "delay": 0}]}
+
+
+def can_link(p):
+    """Only a tunneled printer and its SBC are two machines."""
+    return p.tunneled or p.host == "sbc"
+
+
+def start_link(p):
+    if can_link(p) and oc_link.load(p):
+        start_items(p, LINK, os.path.dirname(os.path.abspath(__file__)))
+
+
+def cmd_link(p, a):
+    """Link a tunneled printer and its SBC, or show the link."""
+    if not can_link(p):
+        raise PluginError("only a tunneled printer and its SBC can be linked; this printer runs Klipper itself")
+    if a.serve:
+        return oc_link.serve(p, sys.modules[__name__])
+    if a.remove:
+        stop_items(p, LINK["id"])
+        if os.path.exists(oc_link.path(p)):
+            os.unlink(oc_link.path(p))
+        print("Not linked any more. Run oc-plugin link --remove on %s too." % OTHER[p.host])
+        return 0
+    link = oc_link.load(p)
+    if a.address:
+        if p.host != "sbc":
+            raise PluginError("run oc-plugin link without an address here, then link from the SBC")
+        if not oc_link.ADDRESS_RE.match(a.address):
+            raise PluginError("give the printer's address, like 192.168.1.50")
+        key = re.sub(r"[\s-]", "", input("Key shown on the printer: ")).lower()
+        if not re.match(r"^[0-9a-f]{32}$", key):
+            raise PluginError("that's not a link key; run oc-plugin link on the printer to see it")
+        link = {"key": key, "address": a.address, "port": oc_link.PORT}
+        try:
+            oc_link.call_json(link, p.host, "GET", "/link/status")
+        except oc_link.LinkError as e:
+            raise PluginError("not linked: %s" % e)
+        stop_items(p, LINK["id"])
+        oc_link.save(p, link)
+        start_link(p)
+    elif not link:
+        if p.host == "sbc":
+            raise PluginError("not linked. Run oc-plugin link on the printer first; it shows what to run here")
+        oc_link.save(p, {"key": os.urandom(16).hex()})
+        link = oc_link.load(p)
+        start_link(p)
+    if not link.get("address"):
+        key = link["key"]
+        print("Now run this on the SBC, as your normal user:\n\n  oc-plugin link %s\n\nand give it this key:\n\n  %s\n\n"
+              "Whoever has the key can manage the plugins on both machines."
+              % ((local_networks() or ["<this printer's address>"])[0],
+                 "-".join(key[i:i + 4] for i in range(0, len(key), 4))))
+        return 0
+    try:
+        there = oc_link.call_json(link, p.host, "GET", "/link/status")
+    except oc_link.LinkError as e:
+        raise PluginError("linked, but %s" % e)
+    print("Linked with %s: %s at %s" % (OTHER[p.host], there["name"], link["address"]))
+    return 0
+
+
+OTHER = {"sbc": "the printer", "printer": "the SBC"}
+
+
+def run_there(p, argv):
+    """oc-plugin --on: run a command on the other machine."""
+    if not can_link(p):
+        raise PluginError("--on needs a tunneled printer and its SBC; this printer runs Klipper itself")
+    link = oc_link.load(p)
+    if not link or not link.get("address"):
+        raise PluginError("not linked with %s yet; run oc-plugin link" % OTHER[p.host])
+    why = oc_link.check_remote(argv, sys.modules[__name__])
+    if why:
+        raise PluginError(why)
+    try:
+        r = oc_link.call_json(link, p.host, "POST", "/link/run", {"argv": argv}, timeout=oc_link.RUN_TIMEOUT + 60)
+    except oc_link.LinkError as e:
+        raise PluginError(str(e))
+    sys.stdout.write(r["output"])
+    return r["code"]
 
 
 # ---- restarts ----------------------------------------------------------------
@@ -1354,18 +1450,25 @@ def _with_items(p, a):
 
 
 def cmd_start(p, a):
+    if not a.id:
+        start_link(p)
     for pid, root, m in _with_items(p, a):
         start_items(p, m, root, a.item)
     return 0
 
 
 def cmd_stop(p, a):
+    if not a.id:
+        stop_items(p, LINK["id"])
     for pid, root, m in _with_items(p, a):
         stop_items(p, pid, a.item)
     return 0
 
 
 def cmd_restart(p, a):
+    if not a.id:
+        stop_items(p, LINK["id"])
+        start_link(p)
     for pid, root, m in _with_items(p, a):
         stop_items(p, pid, a.item)
         start_items(p, m, root, a.item)
@@ -1532,6 +1635,8 @@ def cmd_sync(p, a):
 
 def main(argv=None):
     ap = argparse.ArgumentParser(prog="oc-plugin", description="Install and manage OpenCreator plugins.")
+    ap.add_argument("--on", choices=("printer", "sbc"),
+                    help="run the command on this one of a linked printer and SBC")
     sub = ap.add_subparsers(dest="cmd")
     sub.add_parser("list", help="show installed plugins")
     i = sub.add_parser("install", help="install from the catalog, a git URL or a local folder")
@@ -1568,20 +1673,27 @@ def main(argv=None):
                     help="keep the saved SBC if it answers, else look for it on the network and save it")
     mr.add_argument("--scan", action="store_true",
                     help="list every tunnel SBC on the network and pick one")
+    ln = sub.add_parser("link", help="link a tunneled printer and its SBC, or show the link")
+    ln.add_argument("address", nargs="?", help="on the SBC: the printer's address")
+    ln.add_argument("--remove", action="store_true", help="undo the link on this machine")
+    ln.add_argument("--serve", action="store_true", help=argparse.SUPPRESS)
     sub.add_parser("boot", help="start every enabled plugin's startup items (run by startup.sh at boot)")
     r.add_argument("--keep-data", action="store_true", help="keep the plugin's data folder")
     for parser in (i, u, r) + tuple(sub.choices[n] for n in ("enable", "disable")):
         parser.add_argument("--no-restart", action="store_true", help="don't restart Klipper/Moonraker")
+    argv = list(sys.argv[1:] if argv is None else argv)
     a = ap.parse_args(argv)
     p = Paths()
     cmds = {"list": cmd_list, "install": cmd_install, "update": cmd_update, "remove": cmd_remove,
             "enable": cmd_enable, "disable": lambda p, a: cmd_enable(p, a, False), "sync": cmd_sync,
             "start": cmd_start, "stop": cmd_stop, "restart": cmd_restart, "status": cmd_status, "boot": cmd_boot,
-            "search": cmd_search, "logs": cmd_logs, "moonraker": cmd_moonraker}
+            "search": cmd_search, "logs": cmd_logs, "moonraker": cmd_moonraker, "link": cmd_link}
     if a.cmd not in cmds:
         ap.print_help()
         return 2
     try:
+        if a.on and a.on != p.host:
+            return run_there(p, argv[argv.index(a.cmd):])
         return cmds[a.cmd](p, a)
     except PluginError as e:
         print("error: %s" % e, file=sys.stderr)

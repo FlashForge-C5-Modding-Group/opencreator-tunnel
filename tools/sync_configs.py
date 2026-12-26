@@ -62,6 +62,8 @@ EXTRA_FILES = (
      "pi/plugin-manager/oc-plugin"),
     ("fs/usr/data/opencreator/plugin-manager/oc_plugin.py",
      "pi/plugin-manager/oc_plugin.py"),
+    ("fs/usr/data/opencreator/plugin-manager/oc_link.py",
+     "pi/plugin-manager/oc_link.py"),
     ("fs/usr/data/opencreator/plugin-manager/catalog.json",
      "pi/plugin-manager/catalog.json"),
 )

@@ -6,6 +6,7 @@ import select
 import shutil
 import subprocess
 import tempfile
+import threading
 import time
 import unittest
 from unittest import mock
@@ -33,6 +34,49 @@ class GadgetBindingTest(unittest.TestCase):
             self.assertIn("supervisor: still running", destination.getvalue())
         finally:
             c5_socat.LOG_FILE = original_log_file
+
+
+class BeepTest(unittest.TestCase):
+    def test_waveform_is_high_then_low_at_the_real_clock(self):
+        # the same numbers as Kalico's creator5_beeper.py
+        self.assertEqual(c5_socat.wave_counts(2500, 100), (6, 12800, 12800))
+        self.assertEqual(c5_socat.wave_counts(1000, 75), (6, 24000, 40000))
+        self.assertEqual(c5_socat.wave_counts(784, 100)[0], 48)
+        self.assertEqual(c5_socat.wave_counts(2500, 0)[1], 0)
+        with mock.patch.object(c5_socat, "_run_pwm") as run:
+            c5_socat.play_tone(1, 2500, 100)
+        self.assertIn(mock.call("set_wc", "pc12", "12800", "12800"), run.call_args_list)
+
+    def test_out_of_range_beeps_are_refused(self):
+        with mock.patch.object(c5_socat, "play_tone") as play:
+            for line in (b"BEEP DURATION=99999999", b"BEEP FREQUENCY=0", b"BEEP LEVEL=101"):
+                self.assertTrue(c5_socat._handle_beep_line(line).startswith(b"ERROR"), line)
+        play.assert_not_called()
+
+    def test_reopens_a_hung_up_port(self):
+        master, slave = pty.openpty()
+        real, state = c5_socat.termios.tcgetattr, {"hung": False}
+
+        def tcgetattr(fd):
+            if state["hung"] and threading.current_thread().name == "beep":
+                state["hung"] = False
+                raise c5_socat.termios.error(5, "Input/output error")
+            return real(fd)
+        stop = threading.Event()
+        with mock.patch.object(c5_socat, "find_link", return_value=os.ttyname(slave)), \
+                mock.patch.object(c5_socat, "STOP", stop), mock.patch.object(c5_socat, "log") as log, \
+                mock.patch.object(c5_socat, "BEEP_ACCEPT_POLL", 0.05), \
+                mock.patch.object(c5_socat.termios, "tcgetattr", tcgetattr):
+            thread = threading.Thread(target=c5_socat.run_beep_server, name="beep")
+            thread.start()
+            time.sleep(0.3)
+            state["hung"] = True
+            time.sleep(1.5)
+            stop.set()
+            thread.join(3)
+            self.assertEqual([c.args[1].split()[1] for c in log.call_args_list], ["up", "lost,", "up"])
+        os.close(master)
+        os.close(slave)
 
 
 class LoadUsbSerialTest(unittest.TestCase):

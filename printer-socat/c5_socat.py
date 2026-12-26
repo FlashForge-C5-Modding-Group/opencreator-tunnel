@@ -704,10 +704,29 @@ def _run_pwm(*args, tolerate_already_working=False):
                            % (BEEP_COMMAND, result.returncode, detail))
 
 
+def wave_counts(frequency, level):
+    """(prescale, high, low) for cmd_pwm set_wc, as in Kalico's creator5_beeper.py:
+    the clock is 64 MHz at prescale 6 and 8 MHz at 48, and a count is 16 bits."""
+    prescale, clock = 6, 64000000.
+    if clock / frequency > 65535:
+        prescale, clock = 48, 8000000.
+        while clock / frequency > 65535:
+            frequency *= 2
+    period = max(2, int(round(clock / frequency)))
+    high = period * level // 200
+    return prescale, high, period - high
+
+
 _pwm_configured = set()
+_pwm_lock = threading.Lock()    # the serial and network listeners share the buzzer
 
 
 def play_tone(duration_ms, frequency, level, channel=BEEP_CHANNEL):
+    with _pwm_lock:
+        _play_tone(duration_ms, frequency, level, channel)
+
+
+def _play_tone(duration_ms, frequency, level, channel):
     # Same waveform math and sequencing as creator5_beeper.py's
     # _play_tone, run synchronously in the beep listener's own thread.
     # set_level/set_prescale are only ever called here with fixed
@@ -723,8 +742,7 @@ def play_tone(duration_ms, frequency, level, channel=BEEP_CHANNEL):
     # cmd_pwm processes stuck forever in kernel D state waiting on that
     # mutex (visible as "task cmd_pwm ... blocked for more than N
     # seconds" in dmesg), which only a reboot clears.
-    period = max(2, int(round(50000000. / frequency)))
-    high = period * level // 200
+    prescale, high, low = wave_counts(frequency, level)
     if channel not in _pwm_configured:
         _run_pwm("config", channel, "freq=50000000", "max_level=300",
                  "active_level=1", "accuracy_priority=freq",
@@ -733,7 +751,9 @@ def play_tone(duration_ms, frequency, level, channel=BEEP_CHANNEL):
         _run_pwm("set_prescale", channel, "6", tolerate_already_working=True)
         _pwm_configured.add(channel)
     try:
-        _run_pwm("set_wc", channel, str(period), str(high))
+        if prescale != 6:
+            _run_pwm("set_prescale", channel, str(prescale), tolerate_already_working=True)
+        _run_pwm("set_wc", channel, str(high), str(low))
         _run_pwm("enable_channels", channel)
         time.sleep(duration_ms / 1000.)
     finally:
@@ -741,6 +761,8 @@ def play_tone(duration_ms, frequency, level, channel=BEEP_CHANNEL):
             _run_pwm("set_wc", channel, "1", "0")
         finally:
             _run_pwm("disable_channels", channel)
+            if prescale != 6:
+                _run_pwm("set_prescale", channel, "6", tolerate_already_working=True)
 
 
 def _open_beep_tty(path):
@@ -805,6 +827,15 @@ def run_beep_server():
                 fd = None
                 continue
             if not chunk:
+                # A second without data, or the USB cable came out: a hung-up tty
+                # reads as empty at once, for good, so it has to be opened again.
+                try:
+                    termios.tcgetattr(fd)
+                except termios.error:
+                    log("beep", "link lost, reopening")
+                    os.close(fd)
+                    fd = None
+                    STOP.wait(BEEP_ACCEPT_POLL)
                 continue
             log("beep", "rx %r" % (chunk,))
             buf += chunk
@@ -842,6 +873,8 @@ def _handle_beep_line(line):
         level = int(params.get("LEVEL", "100"))
     except ValueError:
         return b"ERROR invalid parameter\n"
+    if not (1 <= duration_ms <= 30000 and 20 <= frequency <= 20000 and 0 <= level <= 100):
+        return b"ERROR parameter out of range\n"
     try:
         play_tone(duration_ms, frequency, level)
     except RuntimeError as exc:
