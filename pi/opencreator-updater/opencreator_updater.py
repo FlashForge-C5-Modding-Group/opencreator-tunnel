@@ -135,6 +135,18 @@ BOOT_FLASH_SH = r"""#!/bin/sh
 DIR=/usr/data/opencreator/mcu-flash-pending
 LOG=/usr/data/logs/oc-mcu-flash-pending.log
 say() { echo "$(date '+%F %T') $*" >> "$LOG"; }
+# What each board runs now, for oc-tunneled, which can't ask the boards. Dropped
+# when the installer has flashed a package since (it rewrites the marker).
+FLASHED=/usr/data/opencreator/mcu-flashed
+record() {
+    mkdir -p "$FLASHED"
+    cat /usr/data/opencreator/mcu-firmware.commit > /tmp/oc-mcu-marker 2>/dev/null
+    cmp -s /tmp/oc-mcu-marker "$FLASHED/marker" || {
+        rm -f "$FLASHED"/*.hex
+        cp /tmp/oc-mcu-marker "$FLASHED/marker"
+    }
+    grep " $1\$" SHA256SUMS | cut -d' ' -f1 > "$FLASHED/$1"
+}
 # Three boots at most, so a board that never takes it can't stall every start.
 tries=$(cat "$DIR/tries" 2>/dev/null || echo 0)
 if [ "$tries" -ge 3 ]; then
@@ -164,13 +176,17 @@ for b in eBoard.hex:/dev/ttyS5 heaterBoard.hex:/dev/ttyS4 levelBoard.hex:/dev/tt
         cat /tmp/oc-mcu-flash.log >> "$LOG"
         grep -qE "STM32Write: success|sendFileSuccessful|finished successfully" /tmp/oc-mcu-flash.log && { ok=1; break; }
     done
-    if [ -n "$ok" ]; then say "$hex flashed"; else say "$hex FAILED"; failed=1; fi
+    if [ -n "$ok" ]; then say "$hex flashed"; record "$hex"; else say "$hex FAILED"; failed=1; fi
 done
 if [ "$failed" = 0 ]; then
     cd / && rm -rf "$DIR"
     say "all MCUs flashed"
 fi
 """
+
+# What oc-tunneled asks for once firmware is queued
+POWER_ON = ("When nothing is printing, switch the printer off and on (a reboot isn't enough) to flash it; "
+            "the tunnel comes back a few minutes later. Update Klipper on the SBC too.")
 
 MODEL_FILE = "printer.model.cfg"
 PRO_MODEL = "%s: Creator 5 Pro\n[include printer.pro.cfg]\n"
@@ -1112,9 +1128,9 @@ class SocUpdater(Updater):
             self.restart_klipper(conflicts)
         return not conflicts
 
-    def sync_tunneled(self) -> bool:
+    def sync_tunneled(self, mcu=True) -> bool:
         """A tunneled printer (oc-tunneled): Klipper and its config are on the SBC,
-        so only OpenCreator's own folders; no configs, Kalico or MCU flash."""
+        so only OpenCreator's own folders and the MCU firmware; no configs or Kalico."""
         if not self.ensure_clone():
             return False
         try:
@@ -1126,6 +1142,8 @@ class SocUpdater(Updater):
         if not self.sync_loopscript():
             self.log("LoopScript files: already up to date")
         write_atomic(self.loopscript_applied, (head + "\n").encode())
+        if mcu:
+            self.queue_tunneled_mcu()
         return True
 
     # ---- Kalico -----------------------------------------------------------------
@@ -1296,10 +1314,45 @@ class SocUpdater(Updater):
         except Exception:
             pass
 
+    def queue_tunneled_mcu(self):
+        """Queue the boards whose firmware in mcu-firmware/ is newer for the next
+        power-on, when tunneled.sh flashes them before it starts the tunnel. The
+        boards talk to the SBC, so what they run comes from what was flashed: the
+        power-on flash's records, or else the package the installer flashed."""
+        wanted = self.mcu_firmware()
+        if not wanted:
+            return
+        marker = self._read(self.ocdir / "mcu-firmware.commit")
+        records = self.ocdir / "mcu-flashed"
+        flashed = {}
+        if (records / "marker").is_file() and self._read(records / "marker") == marker:
+            flashed = {n: self._read(records / n) for n in wanted}
+        version = self._read(self.repo / MCU_FIRMWARE_DIR / "VERSION")
+        installed = bool(version) and marker.startswith(version)
+        todo = {n: h for n, h in wanted.items() if (flashed.get(n) or (h if installed else None)) != h}
+        pending = self.ocdir / "mcu-flash-pending"
+        if (pending / "flash.sh").exists():
+            if not (pending / "SHA256SUMS").is_file():
+                self.log("MCU firmware: the installer's is waiting for a power-on; switch the printer off "
+                         "and on, then run oc-tunneled again")
+                return
+            queued = self._read(pending / "SHA256SUMS")
+            if todo and dict(reversed(line.split()) for line in queued.splitlines()) == todo:
+                self.log("MCU firmware: %s still waiting to be flashed. %s" % (", ".join(sorted(todo)), POWER_ON))
+                return
+            shutil.rmtree(str(pending))
+        elif todo and (pending / "flash.sh.failed").exists():
+            self.log("MCU firmware: the last flash failed, see /usr/data/logs/oc-mcu-flash-pending.log; "
+                     "queueing it again")
+        if not todo:
+            self.log("MCU firmware: already up to date")
+        elif self.stage_boot_flash(sorted(todo), wanted):
+            self.log(POWER_ON)
+
     def stage_boot_flash(self, names, wanted) -> bool:
-        """Leave the boards for startup.sh to flash at the next power-on;
-        True if they were staged (sync_mcu doesn't get here while a power-on
-        flash is still queued)."""
+        """Leave the boards for startup.sh (tunneled.sh on a tunneled printer) to
+        flash at the next power-on; True if they were staged (sync_mcu doesn't get
+        here while a power-on flash is still queued)."""
         pending = self.ocdir / "mcu-flash-pending"
         if not names:
             return False
@@ -1565,10 +1618,10 @@ def main(argv=None):
     ap.add_argument("--no-restart", action="store_true", help="don't restart Klipper")
     ap.add_argument("--no-loopscript", action="store_true", help="soc: leave OpenCreator's own folders alone")
     ap.add_argument("--stdout", action="store_true", help="soc: log to the terminal")
-    ap.add_argument("--no-mcu", action="store_true", help="soc --once: don't flash MCU firmware")
+    ap.add_argument("--no-mcu", action="store_true", help="soc --once or --tunneled: don't flash MCU firmware")
     ap.add_argument("--no-kalico", action="store_true", help="soc --once: don't update Kalico")
     ap.add_argument("--tunneled", action="store_true",
-                    help="soc: a tunneled printer, update OpenCreator's own folders only")
+                    help="soc: a tunneled printer, update OpenCreator's own folders and queue the MCU firmware")
     ap.add_argument("--tick", action="store_true",
                     help="soc: one check, as the watcher (99-opencreator-updater.sh) runs it")
     ap.add_argument("--force-commit", action="append", default=[], metavar="COMMIT",
@@ -1587,7 +1640,7 @@ def main(argv=None):
     u = SocUpdater(config_dir=Path(a.config_dir) if a.config_dir else SOC_CONFIG,
                    clone=Path(a.repo) if a.repo else SOC_CLONE, **kw)
     if a.tunneled:
-        return 0 if u.sync_tunneled() else 1
+        return 0 if u.sync_tunneled(mcu=not a.no_mcu) else 1
     if a.once or a.config_dir:
         try:
             u.apply(restart=not a.no_restart, loopscript=not a.no_loopscript and not a.config_dir,
