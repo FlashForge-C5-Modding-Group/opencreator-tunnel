@@ -1,0 +1,5 @@
+
+# SBC-specific: the Pi running Klipper over the tunnel has no equivalent on
+# the printer itself.
+[temperature_sensor host_pi]
+sensor_type: temperature_host

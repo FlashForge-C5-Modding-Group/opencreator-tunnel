@@ -1,0 +1,36 @@
+name: Sync configs from opencreator-fs
+
+on:
+  schedule:
+    - cron: '23 * * * *'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: sync-configs
+  cancel-in-progress: false
+
+jobs:
+  sync:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Clone opencreator-fs
+        run: git clone --depth 1 https://github.com/FlashForge-C5-Modding-Group/opencreator-fs.git "$RUNNER_TEMP/opencreator-fs"
+      - name: Regenerate tunnel configs
+        run: python3 tools/sync_configs.py "$RUNNER_TEMP/opencreator-fs"
+      - name: Commit if changed
+        run: |
+          if [ -z "$(git status --porcelain)" ]; then
+            echo "opencreator-tunnel configs already match opencreator-fs"
+            exit 0
+          fi
+          branch=$(git branch --show-current)
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add -A
+          git commit -m "sync configs from opencreator-fs $(git -C "$RUNNER_TEMP/opencreator-fs" rev-parse --short HEAD)"
+          git pull --rebase origin "$branch"
+          git push origin "HEAD:$branch"

@@ -359,10 +359,6 @@ copy_missing() {  # copy_missing SRC_FILE DEST_FILE
         added=$((added + 1))
     fi
 }
-# Kalico's MPC file goes first.
-for f in printer.kalico_mpc.cfg; do
-    copy_missing "$PI/kalico/$f" "$CONFIG/$f"
-done
 for src in $(cd "$PI/config" && find . -type f); do
     copy_missing "$PI/config/$src" "$CONFIG/$src"
 done
@@ -383,6 +379,10 @@ fi
 
 step "OpenCreator updater"
 OC_REPO_DIR=$TUNNEL_DIR OC_DATA=$DATA sh "$PI/opencreator-updater/install.sh"
+
+step "Plugins"
+OC_DATA=$DATA OC_KLIPPER_DIR=$KLIPPER_DIR OC_MOONRAKER_DIR=$MOONRAKER_DIR \
+    sh "$PI/plugin-manager/install.sh" || echo "Plugins not set up; the rest of the install goes on"
 
 step "Tunnel gadget service"
 sudo sh "$PI/setup-gadget.sh"

@@ -28,20 +28,20 @@ class FirstSetupTest(unittest.TestCase):
         self.assertNotIn("imported", text)
 
     def test_calibration_page_recommends_everything_in_order(self):
-        lines = render(STEP="5")
+        lines = render(STEP="4")
         text = " ".join(lines)
         self.assertIn("action:prompt_begin Calibrate your printer", text)
-        order = ["C5_CALIBRATE_OFFSETS", "CALIBRATE_INPUT_SHAPER", "VFA_COMPENSATION"]
+        order = ["C5_CALIBRATE_OFFSETS", "CALIBRATE_INPUT_SHAPER", "VFA_MOTORS"]
         self.assertEqual([c for c in order if c in text], order)
         self.assertEqual(sorted(text.index(c) for c in order), [text.index(c) for c in order])
         # Dock positions only when docking gives trouble, after the rest
         docks = next(l for l in lines if "C5_CALIBRATE_TOOL_POSITION" in l)
         self.assertIn("Only if a tool has trouble docking", docks)
-        self.assertGreater(text.index("C5_CALIBRATE_TOOL_POSITION"), text.index("VFA_COMPENSATION"))
-        self.assertEqual(dict(buttons(lines)), {"Next": "_OC_FIRST_SETUP STEP=6"})
+        self.assertGreater(text.index("C5_CALIBRATE_TOOL_POSITION"), text.index("VFA_MOTORS"))
+        self.assertEqual(dict(buttons(lines)), {"Next": "_OC_FIRST_SETUP STEP=5"})
 
     def test_pages_and_their_switches(self):
-        pages = {1: ("FLOW", "flow_calibration"), 2: ("PURGE", "purge"), 3: ("CLOG", "clog_detection"), 4: ("SOAK", "bed_soak")}
+        pages = {1: ("PURGE", "purge"), 2: ("CLOG", "clog_detection"), 3: ("SOAK", "bed_soak")}
         for step, (param, pin) in pages.items():
             with self.subTest(step=step):
                 b = dict(buttons(render(STEP=str(step))))
@@ -49,14 +49,19 @@ class FirstSetupTest(unittest.TestCase):
                 self.assertEqual(b["No"], "_OC_FIRST_SETUP STEP=%d %s=0" % (step + 1, param))
                 self.assertIn("SET_PIN PIN=%s VALUE=1" % pin, render(STEP=str(step + 1), **{param: "1"}))
 
-    def test_pressure_advance_page(self):
-        self.assertIn("action:prompt_begin Pressure Advance Calibration", " ".join(render(STEP="1")))
+    def test_pressure_advance_page_removed(self):
+        lines = " ".join(render(STEP="1"))
+        self.assertNotIn("Pressure Advance", lines)
+        self.assertIn("Purging", lines)
+        self.assertEqual(dict(buttons(render(STEP="0")))["Let's get started!"],
+                         "_OC_FIRST_SETUP STEP=1")
 
     def test_last_page_thanks_and_finishes(self):
-        lines = render(STEP="6")
+        lines = render(STEP="5")
         self.assertIn("SAVE_VARIABLE VARIABLE=c5_first_setup_done VALUE=1", lines)
-        self.assertIn("first version of OpenCreator", " ".join(lines))
-        self.assertIn("action:prompt_end", " ".join(render(STEP="7")))
+        self.assertIn("Thank you for using OpenCreator", " ".join(lines))
+        self.assertEqual(dict(buttons(lines))["Finish"], "_OC_FIRST_SETUP STEP=6")
+        self.assertIn("action:prompt_end", " ".join(render(STEP="6")))
 
 
 if __name__ == "__main__":

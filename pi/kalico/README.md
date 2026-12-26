@@ -1,7 +1,8 @@
 # Kalico notes for the tunneled Pi
 
 Every install runs Kalico, so `pi/config` (including `printer.motor.cfg`) is
-written for it; this folder only holds `printer.kalico_mpc.cfg`.
+written for it. The configs are synced from opencreator-fs; see the main README
+("OpenCreator Updater" and "Development").
 
 The tunneled printer.cfg sets `pressure_advance_smooth_time: 0.06` on all
 four logical extruders. The shared eboard step pin has about 1086 steps/mm
@@ -26,14 +27,13 @@ here because those movements protect the attached tool and nozzle.
 
 ## MPC hotend control
 
-MPC is opt-in and Kalico-only. In the copied `printer.cfg`, uncomment
-`[include printer.mpc.cfg]` and `[include printer.kalico_mpc*.cfg]` (both
-are commented out in `pi/config/printer.cfg`). Keep them after
-`printer.base.cfg`, which includes `AFC/AFC.cfg`, to wrap AFC's `M109`.
+MPC is opt-in and Kalico-only. `printer.cfg` already includes
+`printer.mpc.cfg` (safe on PID; its helpers check for `control: mpc`), with the
+four hotend MPC blocks commented out at the end of that file.
 
-1. Copy `pi/kalico/printer.kalico_mpc.cfg` into `~/printer_data/config/`;
-   it enables MPC on all four hotends with `heater_power: 36`. Never install
-   it on stock Klipper. If an older copy says `heater_power: 50`, change all
+1. Uncomment the `[extruder]` through `[extruder3]` blocks at the end of
+   `printer.mpc.cfg` (under `~/printer_data/config/`). They set
+   `heater_power: 36`. If yours already say `heater_power: 50`, change all
    four to 36 and recalibrate (step 3): saved MPC values scale with it. See
    [heater power](../../../opencreator-fs/config-docs/CREATOR5_MPC.md#heater-power).
 2. Remove each extruder's `control = pid` from `printer.cfg`'s `SAVE_CONFIG`

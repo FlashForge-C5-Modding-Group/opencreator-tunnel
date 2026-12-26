@@ -78,6 +78,7 @@ class NotowerArmingTests(unittest.TestCase):
             NOTOWER + "VARIABLE=grams VALUE=1.5",
             NOTOWER + "VARIABLE=temps VALUE=[220.0,220.0,240.0,220.0]",
             NOTOWER + "VARIABLE=densities VALUE=[0.0,0.0,1.27,0.0]",
+            NOTOWER + "VARIABLE=retracts VALUE=[0.0,0.0,0.0,0.0]",
             NOTOWER + "VARIABLE=armed VALUE=1",
         ])
         armed = out.index(NOTOWER + "VARIABLE=armed VALUE=1")
@@ -90,6 +91,12 @@ class NotowerArmingTests(unittest.TestCase):
                      "HOTEND": "220", "HOTEND2": "240", "POOP": "1.5",
                      "PRINT_TEMP0": "210", "PRINT_TEMP2": "235"})
         self.assertIn(NOTOWER + "VARIABLE=temps VALUE=[210.0,220.0,235.0,220.0]", out)
+
+    def test_slicer_toolchange_retracts_are_stored_per_tool(self):
+        out = start({"TOOL": "0", "TOOLS": "0", "USED_TOOLS": "0,2",
+                     "HOTEND": "220", "POOP": "0.05",
+                     "RETRACT0": "3", "RETRACT2": "2.5"})
+        self.assertIn(NOTOWER + "VARIABLE=retracts VALUE=[3.0,0.0,2.5,0.0]", out)
 
     def test_single_tool_or_no_poop_never_arms(self):
         for params in ({"TOOL": "1", "TOOLS": "1", "HOTEND": "220", "POOP": "2"},
@@ -122,14 +129,17 @@ class NotowerSwapTests(unittest.TestCase):
 
 
 class NotowerPurgeTests(unittest.TestCase):
-    def purge(self, target, **state):
+    def purge(self, target, commands=(), **state):
         notower = variables(section("gcode_macro _OC_NOTOWER"))
         notower.update(state)
         printer = {
+            "gcode": {"commands": {name: {} for name in commands}},
             "gcode_macro _OC_NOTOWER": notower,
             "configfile": {"settings": {"extruder1": {"filament_diameter": 1.75}}},
             "extruder1": {"target": target},
             "fan_generic fanM106": {"speed": 0.4},
+            "creator5_toolchanger": {"prep_approach_x": 250.0,
+                                     "prep_approach_y": 250.0},
         }
         return render("_OC_NOTOWER_PURGE", printer, {"T": "1"})
 
@@ -153,18 +163,34 @@ class NotowerPurgeTests(unittest.TestCase):
         # as the retract ends, then straight out of the bucket: no waiting
         first_move = next(i for i, line in enumerate(out) if line.startswith("G1 E"))
         self.assertLess(out.index("SET_FAN_SPEED FAN=fanM106 SPEED=1"), first_move)
-        self.assertEqual(out[-4:], ["G1 E-1.0 F1200",
+        self.assertEqual(out[-6:], ["G1 E-1.0 F1200",
                                     "SET_FAN_SPEED FAN=fanM106 SPEED=0.4",
                                     "C5_LEAVE_PURGE_BUCKET",
+                                    "G90",
+                                    "G1 X250.000 Y250.000 F18000",
                                     "RESTORE_GCODE_STATE NAME=OC_NOTOWER"])
         self.assertEqual([line for line in out if line.startswith(("G4", "M400"))], [])
 
     def test_slicer_density_and_print_temperature_over_a_hotter_target(self):
         out = self.purge(245.0, grams=1.0, temps=[0.0, 230.0, 0.0, 0.0],
                          densities=[0.0, 1.27, 0.0, 0.0])
-        self.assertIn("SET_HEATER_TEMPERATURE HEATER=extruder1 TARGET=230.0", out)
+        self.assertIn("SET_HEATER_TEMPERATURE HEATER=extruder1 TARGET=245.0", out)
         self.assertAlmostEqual(sum(self.extruded(out)),
                                1000.0 / 1.27 / 2.40528, delta=0.1)
+
+    def test_retracts_the_slicers_toolchange_length_for_that_tool(self):
+        out = self.purge(230.0, grams=1.0, temps=[0.0, 230.0, 0.0, 0.0],
+                         retracts=[0.0, 3.0, 0.0, 0.0])
+        self.assertIn("G1 E-3.0 F1200", out)
+        self.assertNotIn("G1 E-1.0 F1200", out)
+
+    def test_wipes_after_the_retract_when_kalico_has_the_wipe(self):
+        out = self.purge(230.0, commands=("C5_PURGE_WIPE_NOW",), grams=1.0,
+                         temps=[0.0, 230.0, 0.0, 0.0])
+        retract = out.index("G1 E-1.0 F1200")
+        self.assertEqual(out[retract:retract + 4], [
+            "G1 E-1.0 F1200", "C5_PURGE_WIPE_NOW",
+            "SET_FAN_SPEED FAN=fanM106 SPEED=0.4", "C5_LEAVE_PURGE_BUCKET"])
 
     def test_current_target_without_a_print_temperature(self):
         out = self.purge(245.0, grams=1.0, temps=[0.0, 0.0, 0.0, 0.0])

@@ -180,10 +180,6 @@ copy_missing() {
     say "added $dest"
 }
 
-# Kalico-only config, copied ahead of the generic template on first install.
-for name in printer.kalico_mpc.cfg; do
-    copy_missing "$PI/kalico/$name" "$CONFIG/$name"
-done
 find "$PI/config" -type f | while IFS= read -r src; do
     rel=${src#"$PI/config/"}
     [ "$rel" = printer.cfg ] && continue
@@ -263,6 +259,8 @@ if ! grep -q '^\[timelapse\]$' "$CONFIG/moonraker.conf"; then
     say "enabled timelapse in Moonraker"
 fi
 OC_REPO_DIR=$REPO OC_DATA=$DATA sh "$PI/opencreator-updater/install.sh"
+OC_DATA=$DATA OC_KLIPPER_DIR=$KLIPPER OC_MOONRAKER_DIR=$MOONRAKER \
+    sh "$PI/plugin-manager/install.sh" || say "plugins not set up; the rest of the install goes on"
 
 # setup-gadget.sh installs the gser service and a dependency drop-in for the
 # existing KIAUH klipper.service; it does not replace that service unit.
