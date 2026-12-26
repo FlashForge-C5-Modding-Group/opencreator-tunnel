@@ -135,6 +135,10 @@ BOOT_FLASH_SH = r"""#!/bin/sh
 DIR=/usr/data/opencreator/mcu-flash-pending
 LOG=/usr/data/logs/oc-mcu-flash-pending.log
 say() { echo "$(date '+%F %T') $*" >> "$LOG"; }
+# The flashers' output adds up: over 2 MB, only the last 1 MB is kept
+if [ "$(cat "$LOG" 2>/dev/null | wc -c)" -gt 2097152 ]; then
+    tail -c 1048576 "$LOG" > "$LOG.new" && mv "$LOG.new" "$LOG" || rm -f "$LOG.new"
+fi
 # What each board runs now, for oc-tunneled, which can't ask the boards. Dropped
 # when the installer has flashed a package since (it rewrites the marker).
 FLASHED=/usr/data/opencreator/mcu-flashed
