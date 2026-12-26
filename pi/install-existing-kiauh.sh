@@ -259,6 +259,8 @@ if ! grep -q '^\[timelapse\]$' "$CONFIG/moonraker.conf"; then
     say "enabled timelapse in Moonraker"
 fi
 OC_REPO_DIR=$REPO OC_DATA=$DATA sh "$PI/opencreator-updater/install.sh"
+OC_DATA=$DATA OC_KLIPPER_DIR=$KLIPPER OC_MOONRAKER_DIR=$MOONRAKER \
+    sh "$PI/plugin-manager/install.sh" || say "plugins not set up; the rest of the install goes on"
 
 # setup-gadget.sh installs the gser service and a dependency drop-in for the
 # existing KIAUH klipper.service; it does not replace that service unit.

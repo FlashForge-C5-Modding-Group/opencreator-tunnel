@@ -380,6 +380,10 @@ fi
 step "OpenCreator updater"
 OC_REPO_DIR=$TUNNEL_DIR OC_DATA=$DATA sh "$PI/opencreator-updater/install.sh"
 
+step "Plugins"
+OC_DATA=$DATA OC_KLIPPER_DIR=$KLIPPER_DIR OC_MOONRAKER_DIR=$MOONRAKER_DIR \
+    sh "$PI/plugin-manager/install.sh" || echo "Plugins not set up; the rest of the install goes on"
+
 step "Tunnel gadget service"
 sudo sh "$PI/setup-gadget.sh"
 

@@ -120,7 +120,8 @@ Then it sets up the printer:
 
 5. **Config**: if `printer.cfg` doesn't exist yet, it copies in `pi/config`. An existing config is left alone.
 6. **Updater**: installs the OpenCreator updater service.
-7. **Tunnel**: runs `setup-gadget.sh` and starts the services. On a first install, reboot so the USB gadget comes up; Klipper starts after it.
+7. **Plugins**: installs `oc-plugin` and its services (see [Plugins](#plugins)).
+8. **Tunnel**: runs `setup-gadget.sh` and starts the services. On a first install, reboot so the USB gadget comes up; Klipper starts after it.
 
 Running it again updates the git checkouts and Fluidd, and leaves your config alone.
 
@@ -355,6 +356,29 @@ place (path, origin, branch, duplicate options; backup
 This only updates the SBC. The printer's own OpenCreator files are updated by
 running `oc-tunneled` over SSH on the printer (see opencreator-fs's
 `config-docs/UPDATER.md`).
+
+## Plugins
+
+`pi/plugin-manager/install.sh` sets up OpenCreator's plugin manager on the SBC.
+Both installers run it, and so does the updater, for SBCs installed before it
+existed. Without passwordless `sudo` the updater can't, and prints the command
+to run once (`journalctl -u opencreator-updater`):
+
+```sh
+sh ~/opencreator-tunnel/pi/plugin-manager/install.sh
+```
+
+It installs, and rerunning it only changes what differs:
+
+- `/usr/local/bin/oc-plugin`, with this SBC's folders written in. To change them, rerun it with
+  `OC_KLIPPER_DIR`, `OC_MOONRAKER_DIR`, `OC_CONFIG_DIR` or `OC_PLUGINS_DIR` set (default
+  `~/opencreator-plugins`).
+- An `oc-plugins.conf` drop-in for `klipper.service` and `moonraker.service`, which links the plugins before
+  every start. A plugin that can't be linked doesn't keep either from starting.
+- `oc-plugins.service`, which starts the plugins' background programs at boot.
+
+It never restarts Klipper or Moonraker. `oc-plugin`, `oc_plugin.py` and `catalog.json` come from
+opencreator-fs through `tools/sync_configs.py`; don't edit them here.
 
 ### Updater repair
 

@@ -6,8 +6,8 @@ shared config template. This script derives opencreator-tunnel's pi/config
 from it, applying only the differences a tunnel SBC needs: local paths,
 gadget serial ports, the remote beeper, the host temperature sensor, the
 first-time setup wording (an SBC can't read the printer's calibration files),
-and dropping SoC-only files. It also syncs the updater, Moonraker helpers and
-Fluidd macro layout that the configs call.
+and dropping SoC-only files. It also syncs the updater, the plugin manager,
+Moonraker helpers and Fluidd macro layout that the configs call.
 
 Run it from an opencreator-tunnel checkout next to opencreator-fs:
 
@@ -58,6 +58,12 @@ EXTRA_FILES = (
      "pi/moonraker/opencreator_cancel.py"),
     ("fs/usr/data/opencreator/fluidd/macros.json",
      "pi/fluidd/macros.json"),
+    ("fs/usr/data/opencreator/plugin-manager/oc-plugin",
+     "pi/plugin-manager/oc-plugin"),
+    ("fs/usr/data/opencreator/plugin-manager/oc_plugin.py",
+     "pi/plugin-manager/oc_plugin.py"),
+    ("fs/usr/data/opencreator/plugin-manager/catalog.json",
+     "pi/plugin-manager/catalog.json"),
 )
 
 # Mechanical path changes: the printer's paths -> the SBC's paths.
