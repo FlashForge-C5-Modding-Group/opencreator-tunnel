@@ -177,10 +177,23 @@ for b in eBoard.hex:/dev/ttyS5 heaterBoard.hex:/dev/ttyS4 levelBoard.hex:/dev/tt
         else
             ./IAPCommand "$hex" "$tty" > /tmp/oc-mcu-flash.log 2>&1
         fi
+        code=$?
         cat /tmp/oc-mcu-flash.log >> "$LOG"
         grep -qE "STM32Write: success|sendFileSuccessful|finished successfully" /tmp/oc-mcu-flash.log && { ok=1; break; }
+        # stopped by startup/flash-pending.sh: again at the next power-on, not now
+        [ "$code" -lt 128 ] || break
     done
-    if [ -n "$ok" ]; then say "$hex flashed"; record "$hex"; else say "$hex FAILED"; failed=1; fi
+    if [ -n "$ok" ]; then
+        say "$hex flashed"
+        record "$hex"
+        # done: not again when another board needs the next power-on
+        grep -v " $hex\$" SHA256SUMS > SHA256SUMS.new
+        mv SHA256SUMS.new SHA256SUMS
+        rm -f "$hex"
+    else
+        say "$hex FAILED"
+        failed=1
+    fi
 done
 if [ "$failed" = 0 ]; then
     cd / && rm -rf "$DIR"
@@ -973,6 +986,7 @@ class SocUpdater(Updater):
             elif part == "firmware":
                 self._chmod(new / "firmwareExe", 0o755)
                 self._chmod(new / "driver.sh", 0o755)
+                self._chmod(new / "bootscreen", 0o755)
             elif part == "plugin-manager":
                 self._chmod(new / "oc-plugin", 0o755)
             elif part == "mcu-flash":
