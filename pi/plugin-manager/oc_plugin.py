@@ -22,6 +22,7 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import oc_link  # noqa: E402
 
 MANIFEST = "opencreator-plugin.json"
+SCREEN_MANIFEST = "plugin.json"
 ID_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{1,40}$")
 # Capitals too: a module is named like its config section, and AFC finds its units by "AFC_"
 MODULE_RE = re.compile(r"^[A-Za-z0-9_]+\.py$")
@@ -98,6 +99,10 @@ class Paths:
         kalico = os.path.join(self.klipper, "klippy", "plugins")
         self.extras = kalico if os.path.isdir(kalico) else self.builtin
         self.components = os.path.join(self.moonraker, "moonraker", "components")
+        # HappyScreen looks for its plugins next to its program, and notices new ones by itself
+        self.screen = env("OC_HAPPYSCREEN_DIR") or (
+            "/usr/data/happyscreen" if soc else os.path.join(home, "happyscreen"))
+        self.screen_plugins = os.path.join(self.screen, "plugins")
         self.klipper_cfg = os.path.join(self.config, "plugins")
         self.moonraker_cfg = os.path.join(self.config, "plugins", "moonraker")
         self.state = os.path.join(self.plugins, "state.json")
@@ -189,6 +194,10 @@ def load_manifest(root):
     for key in ("klipper_config", "moonraker_config"):
         if m.get(key) is not None:
             _inside(root, m[key], key)
+    if m.get("happyscreen") is not None:
+        if not isinstance(m["happyscreen"], str):
+            raise PluginError("happyscreen must be a folder")
+        _inside(root, os.path.join(m["happyscreen"], SCREEN_MANIFEST), "happyscreen")
     services = m.setdefault("restart", [])
     if not isinstance(services, list) or not set(services) <= {"klipper", "moonraker"}:
         raise PluginError("restart must list klipper and/or moonraker")
@@ -711,6 +720,8 @@ def _parts(m):
         out.append("Moonraker component %s" % ", ".join(names))
     if m.get("moonraker_config"):
         out.append("Moonraker config")
+    if m.get("happyscreen"):
+        out.append("HappyScreen plugin")
     for item in m.get("startup", []):
         out.append("%s %s" % ("service" if item["type"] == "service" else "boot task", item["name"]))
     if m.get("scripts"):
@@ -834,10 +845,11 @@ def write_menu(p):
 
 def sync(p, klipper=True, moonraker=True):
     """Make the links and config includes match the enabled plugins. Safe to run any time."""
+    screen = klipper                            # with one of the two: both run at the same time at boot
     if p.tunneled:
-        return []                               # Klipper and Moonraker are on the SBC
+        klipper = moonraker = False             # they are on the SBC, the touchscreen is here
     disabled = set(read_state(p)["disabled"])
-    extras, components, kcfg, mcfg = set(), set(), set(), set()
+    extras, components, kcfg, mcfg, screens = set(), set(), set(), set(), set()
     problems = []
     for root in installed(p):
         try:
@@ -848,6 +860,11 @@ def sync(p, klipper=True, moonraker=True):
         if m["id"] in disabled:
             continue
         try:
+            if screen and m.get("happyscreen") and os.path.isdir(p.screen):
+                os.makedirs(p.screen_plugins, exist_ok=True)
+                link = os.path.join(p.screen_plugins, m["id"])
+                _link(os.path.normpath(os.path.join(root, m["happyscreen"])), link, p)
+                screens.add(link)
             if klipper:
                 if os.path.isdir(p.extras):
                     for rel in m["klippy_extras"]:
@@ -879,6 +896,8 @@ def sync(p, klipper=True, moonraker=True):
                     mcfg.add(path)
         except PluginError as e:
             problems.append("%s: %s" % (m["id"], e))
+    if screen:
+        _prune(p.screen_plugins, screens, p)
     if klipper:
         _prune(p.extras, extras, p)
         _prune(p.klipper_cfg, kcfg, p)
@@ -1264,6 +1283,10 @@ def cmd_install(p, a):
     for msg in problems:
         print("warning: " + msg)
     print("Installed %s %s" % (m["name"], m["version"]))
+    if m.get("happyscreen") and not os.path.isdir(p.screen):
+        print("note: it has a part for HappyScreen, which isn't in %s" % p.screen)
+    elif m.get("happyscreen"):
+        print("Turn it on on the touchscreen: Settings, HappyPlugins")
     scripts = [s for s in ("install.sh", "uninstall.sh", "update.sh") if os.path.isfile(os.path.join(dest, s))]
     if m.get("zmod") and scripts:
         print("note: ZMOD plugin; its %s were not run (they expect ZMOD)" % ", ".join(scripts))
@@ -1532,6 +1555,8 @@ def cmd_boot(p, a):
     the OC_PLUGIN_MARKET dialog shows."""
     a.id, a.item = None, None
     status = cmd_start(p, a)
+    if p.tunneled:                              # elsewhere every Klipper start does it
+        sync(p)
     try:
         load_catalog(p)
         write_menu(p)
