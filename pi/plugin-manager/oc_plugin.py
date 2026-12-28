@@ -46,84 +46,23 @@ MOONRAKER_PORT = 7125
 STOCK_SCRIPTS = ("/usr/prog/app_startup.sh", "/usr/prog/PROGRAM/runFirmwareExe.sh")
 # Startup item logs are rotated past this size (on the printer they're in /tmp, which is RAM)
 LOG_MAX = 512 * 1024
-# The OC_PLUGINS dialog, written into the Klipper plugins folder at every sync. Plugin
-# ids can't start with "_", so no plugin's own config can take this name.
+# The OC_PLUGINS dialog's macros and the module behind them, written into the Klipper plugins
+# folder at every sync. Plugin ids can't start with "_", so no plugin's own config can take this name.
 MENU = "_oc-plugins.cfg"
-MENU_MACROS = """
+MENU_MODULE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "oc_plugin_menu.py")
+MENU_CONFIG = """
+[oc_plugin_menu]
+path: %s
+
 [gcode_macro OC_PLUGINS]
 description: Show the installed OpenCreator plugins
-variable_plugins: @PLUGINS@
-variable_market: @MARKET@
 gcode:
-  RESPOND TYPE=command MSG="action:prompt_end"
-  RESPOND TYPE=command MSG="action:prompt_begin Plugins ({plugins|length})"
-  {% if not plugins %}
-    RESPOND TYPE=command MSG="action:prompt_text No plugins are installed. Install one over SSH with: oc-plugin install <git URL>"
-  {% else %}
-    RESPOND TYPE=command MSG="action:prompt_text Tap a plugin for its details."
-    {% for plugin in plugins %}
-      RESPOND TYPE=command MSG="action:prompt_button {plugin.label}|OC_PLUGIN_INFO ID={plugin.id}|{plugin.color}"
-    {% endfor %}
-  {% endif %}
-  RESPOND TYPE=command MSG="action:prompt_footer_button Marketplace|OC_PLUGIN_MARKET"
-  RESPOND TYPE=command MSG="action:prompt_footer_button Close|_OC_PLUGINS_CLOSE"
-  RESPOND TYPE=command MSG="action:prompt_show"
-
-[gcode_macro OC_PLUGIN_INFO]
-description: Show one plugin's details (ID=plugin id)
-gcode:
-  {% set found = printer["gcode_macro OC_PLUGINS"].plugins|selectattr("id", "equalto", params.ID|default("")|lower)|list %}
-  {% if not found %}
-    { action_raise_error("No plugin with ID " ~ params.ID|default("")) }
-  {% endif %}
-  {% set plugin = found[0] %}
-  RESPOND TYPE=command MSG="action:prompt_end"
-  RESPOND TYPE=command MSG="action:prompt_begin {plugin.title}"
-  {% for line in plugin.lines %}
-    RESPOND TYPE=command MSG="action:prompt_text {line}"
-  {% endfor %}
-  RESPOND TYPE=command MSG="action:prompt_footer_button Back|OC_PLUGINS"
-  RESPOND TYPE=command MSG="action:prompt_footer_button Close|_OC_PLUGINS_CLOSE"
-  RESPOND TYPE=command MSG="action:prompt_show"
+  _OC_PLUGIN_LIST
 
 [gcode_macro OC_PLUGIN_MARKET]
 description: Show every plugin in the OpenCreator plugin catalog
 gcode:
-  {% set market = printer["gcode_macro OC_PLUGINS"].market %}
-  RESPOND TYPE=command MSG="action:prompt_end"
-  RESPOND TYPE=command MSG="action:prompt_begin Plugin marketplace ({market|length})"
-  {% if not market %}
-    RESPOND TYPE=command MSG="action:prompt_text The plugin catalog couldn't be read. Run oc-plugin search over SSH to fetch it."
-  {% else %}
-    RESPOND TYPE=command MSG="action:prompt_text Blue: official. Yellow: unofficial. Grey: installed. Red: doesn't run on this printer."
-    {% for plugin in market %}
-      RESPOND TYPE=command MSG="action:prompt_button {plugin.label}|OC_PLUGIN_MARKET_INFO ID={plugin.id}|{plugin.color}"
-    {% endfor %}
-  {% endif %}
-  RESPOND TYPE=command MSG="action:prompt_footer_button Installed|OC_PLUGINS"
-  RESPOND TYPE=command MSG="action:prompt_footer_button Close|_OC_PLUGINS_CLOSE"
-  RESPOND TYPE=command MSG="action:prompt_show"
-
-[gcode_macro OC_PLUGIN_MARKET_INFO]
-description: Show one catalog plugin's details (ID=plugin id)
-gcode:
-  {% set found = printer["gcode_macro OC_PLUGINS"].market|selectattr("id", "equalto", params.ID|default("")|lower)|list %}
-  {% if not found %}
-    { action_raise_error("No plugin with ID " ~ params.ID|default("") ~ " in the catalog") }
-  {% endif %}
-  {% set plugin = found[0] %}
-  RESPOND TYPE=command MSG="action:prompt_end"
-  RESPOND TYPE=command MSG="action:prompt_begin {plugin.title}"
-  {% for line in plugin.lines %}
-    RESPOND TYPE=command MSG="action:prompt_text {line}"
-  {% endfor %}
-  RESPOND TYPE=command MSG="action:prompt_footer_button Back|OC_PLUGIN_MARKET"
-  RESPOND TYPE=command MSG="action:prompt_footer_button Close|_OC_PLUGINS_CLOSE"
-  RESPOND TYPE=command MSG="action:prompt_show"
-
-[gcode_macro _OC_PLUGINS_CLOSE]
-gcode:
-  RESPOND TYPE=command MSG="action:prompt_end"
+  _OC_PLUGIN_MARKET_LIST
 """
 
 
@@ -177,6 +116,7 @@ class Paths:
         self.model = env("OC_PRINTER_MODEL")
         self.catalog = env("OC_PLUGIN_CATALOG") or CATALOG_URL
         self.catalog_cache = os.path.join(self.plugins, ".catalog.json")
+        self.menu = os.path.join(self.plugins, ".menu.json")
 
 
 # ---- manifests ---------------------------------------------------------------
@@ -867,22 +807,29 @@ def market_summaries(p):
     return out
 
 
-def _variable_literal(value):
-    # Klipper reads variable_ values with ast.literal_eval, but its config parser cuts a
-    # line at # or ;. Both only occur inside strings here, so escaping them is safe.
-    return repr(value).replace("#", "\\x23").replace(";", "\\x3b")
-
-
-def menu_config(p):
-    return ("# Written by oc-plugin at every sync; edits are replaced. OC_PLUGINS shows the plugins,"
-            " OC_PLUGIN_MARKET the catalog.\n"
-            + MENU_MACROS.replace("@PLUGINS@", _variable_literal(plugin_summaries(p)))
-            .replace("@MARKET@", _variable_literal(market_summaries(p))))
+def _link_menu(p):
+    """Whether Klipper has the dialogs' module. Without it their config would keep Klipper from starting."""
+    link = os.path.join(p.extras, os.path.basename(MENU_MODULE))
+    if not os.path.isfile(MENU_MODULE) or not os.path.isdir(p.extras):
+        return False
+    if os.path.islink(link):
+        if os.path.realpath(link) == os.path.realpath(MENU_MODULE):
+            return True
+        os.unlink(link)
+    elif os.path.exists(link):
+        return False
+    os.symlink(MENU_MODULE, link)
+    return True
 
 
 def write_menu(p):
-    if not p.tunneled and os.path.isdir(p.klipper_cfg):
-        _write(os.path.join(p.klipper_cfg, MENU), menu_config(p))
+    """What the OC_PLUGINS and OC_PLUGIN_MARKET dialogs show, and their config."""
+    if p.tunneled:
+        return                                  # Klipper is on the SBC
+    _write(p.menu, json.dumps({"plugins": plugin_summaries(p), "market": market_summaries(p)}))
+    _write(os.path.join(p.klipper_cfg, MENU),
+           "# Written by oc-plugin at every sync; edits are replaced. OC_PLUGINS shows the plugins,"
+           " OC_PLUGIN_MARKET the catalog.\n" + (MENU_CONFIG % p.menu if _link_menu(p) else ""))
 
 
 def sync(p, klipper=True, moonraker=True):
@@ -935,7 +882,7 @@ def sync(p, klipper=True, moonraker=True):
     if klipper:
         _prune(p.extras, extras, p)
         _prune(p.klipper_cfg, kcfg, p)
-        _write(os.path.join(p.klipper_cfg, MENU), menu_config(p))
+        write_menu(p)
         _ensure_include(os.path.join(p.config, "printer.cfg"), KLIPPER_INCLUDE)
     if moonraker:
         _prune(p.components, components, p)
@@ -1552,7 +1499,10 @@ def cmd_search(p, a):
             have.add(load_manifest(root)["id"])
         except PluginError:
             have.add(os.path.basename(root))
-    found = [e for e in load_catalog(p)
+    catalog = load_catalog(p)
+    if os.path.isfile(p.menu):
+        write_menu(p)
+    found = [e for e in catalog
              if term in " ".join(str(e.get(k, "")) for k in ("id", "name", "description", "author")).lower()]
     if not found:
         print("Nothing in the catalog matches %r" % a.term if term else "The plugin catalog is empty")
@@ -1579,7 +1529,7 @@ def cmd_search(p, a):
 
 def cmd_boot(p, a):
     """At boot (startup.sh): start every enabled plugin's startup items, then refresh the catalog
-    the OC_PLUGIN_MARKET dialog shows (Klipper reads it at its next start)."""
+    the OC_PLUGIN_MARKET dialog shows."""
     a.id, a.item = None, None
     status = cmd_start(p, a)
     try:
