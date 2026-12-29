@@ -15,6 +15,7 @@ import tarfile
 import tempfile
 import socket
 import time
+import urllib.error
 import urllib.request
 from concurrent.futures import ThreadPoolExecutor
 
@@ -1296,6 +1297,45 @@ def cmd_install(p, a):
     return 0
 
 
+GITHUB_RE = re.compile(r"^https://github\.com/([\w.-]+/[\w.-]+?)(\.git)?/?$")
+
+
+def follow_move(root):
+    """When the plugin's GitHub repository was renamed or moved, uses its new address from now on. GitHub
+    only forwards the old one until somebody makes a new repository with that name."""
+    info = git_info(root)
+    old = info and GITHUB_RE.match(info["origin"])
+    if not old:
+        return
+    req = urllib.request.Request("https://github.com/" + old.group(1), method="HEAD")
+    try:
+        with urllib.request.urlopen(req, timeout=10) as r:
+            new = GITHUB_RE.match(r.geturl())
+    except urllib.error.HTTPError:      # deleted or private: nothing to follow
+        return
+    if new and new.group(1).lower() != old.group(1).lower():
+        url = "https://github.com/%s%s" % (new.group(1), old.group(2) or "")
+        git("remote", "set-url", "origin", url, cwd=root)
+        print("%s: its repository moved to %s" % (os.path.basename(root), url))
+
+
+def follow_moves(p, tries=12, pause=10):
+    """follow_move for every plugin, for those that only Fluidd or Mainsail updates. At boot the network and
+    the clock (for https) take a moment, so it tries for two minutes."""
+    left = installed(p)
+    for n in range(tries):
+        if n:
+            time.sleep(pause)
+        try:
+            while left:
+                follow_move(left[0])
+                left.pop(0)
+            return
+        except (OSError, PluginError) as e:
+            why = e
+    print("note: couldn't check whether plugins moved: %s" % why, file=sys.stderr)
+
+
 def pull(root):
     """Fast-forwards a plugin checkout. When the plugin's repository was rewritten from scratch (its new
     history shares no commit with this checkout, e.g. one fresh commit force-pushed over the old ones),
@@ -1333,6 +1373,10 @@ def cmd_update(p, a):
             print("%s: not a git checkout, reinstall it to update" % os.path.basename(root))
             continue
         before = git("rev-parse", "HEAD", cwd=root)
+        try:
+            follow_move(root)
+        except OSError:
+            pass                                # no network: pull says so
         pull(root)
         if git("rev-parse", "HEAD", cwd=root) != before:
             try:
@@ -1552,7 +1596,8 @@ def cmd_search(p, a):
 
 def cmd_boot(p, a):
     """At boot (startup.sh): start every enabled plugin's startup items, then refresh the catalog
-    the OC_PLUGIN_MARKET dialog shows."""
+    the OC_PLUGIN_MARKET dialog shows, and follow plugins whose repository moved. The next Moonraker
+    start puts a new address in its config (sync)."""
     a.id, a.item = None, None
     status = cmd_start(p, a)
     if p.tunneled:                              # elsewhere every Klipper start does it
@@ -1562,6 +1607,7 @@ def cmd_boot(p, a):
         write_menu(p)
     except Exception as e:
         print("note: couldn't refresh the plugin marketplace: %s" % e, file=sys.stderr)
+    follow_moves(p)
     return status
 
 
