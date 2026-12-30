@@ -3,6 +3,7 @@
 #
 # This file may be distributed under the terms of the GNU GPLv3 license.
 import argparse
+import fcntl
 import io
 import json
 import os
@@ -65,6 +66,21 @@ gcode:
 description: Show every plugin in the OpenCreator plugin catalog
 gcode:
   _OC_PLUGIN_MARKET_LIST
+
+[gcode_macro OC_PLUGIN_INSTALL]
+description: Install a plugin from the OpenCreator catalog, by its ID; without one, show the catalog
+gcode:
+  _OC_PLUGIN_INSTALL ID="{params.ID|default('')}" CONFIRM={params.CONFIRM|default(0)|int}
+
+[gcode_macro OC_PLUGIN_UPDATE]
+description: Update an OpenCreator plugin, by its ID; without one, all of them
+gcode:
+  _OC_PLUGIN_UPDATE ID="{params.ID|default('')}"
+
+[gcode_macro OC_PLUGIN_REMOVE]
+description: Remove an OpenCreator plugin, by its ID; without one, show the installed ones
+gcode:
+  _OC_PLUGIN_REMOVE ID="{params.ID|default('')}" CONFIRM={params.CONFIRM|default(0)|int}
 """
 
 
@@ -123,6 +139,7 @@ class Paths:
         self.catalog = env("OC_PLUGIN_CATALOG") or CATALOG_URL
         self.catalog_cache = os.path.join(self.plugins, ".catalog.json")
         self.menu = os.path.join(self.plugins, ".menu.json")
+        self.later = None                       # in a job: the services that should restart after it
 
 
 # ---- manifests ---------------------------------------------------------------
@@ -730,9 +747,28 @@ def _parts(m):
     return out
 
 
+# Buttons of the dialogs; what they run is in oc_plugin_menu.py
+BUTTONS = {"install": "Install|_OC_PLUGIN_INSTALL ID=%s CONFIRM=1|primary",
+           "install_unofficial": "Install|_OC_PLUGIN_INSTALL ID=%s CONFIRM=1|warning",
+           "update": "Update|_OC_PLUGIN_UPDATE ID=%s|primary",
+           "enable": "Turn on|OC_PLUGIN_ENABLE ID=%s|primary",
+           "disable": "Turn off|OC_PLUGIN_DISABLE ID=%s",
+           "remove": "Remove|_OC_PLUGIN_REMOVE ID=%s|error"}
+
+
+def _buttons(pid, *actions):
+    return [BUTTONS[action] % pid for action in actions]
+
+
+def _same_address(url):
+    url = url.lower().rstrip("/")
+    return url[:-4] if url.endswith(".git") else url
+
+
 def plugin_summaries(p):
     """Each installed plugin as the OC_PLUGINS dialog shows it."""
     disabled = set(read_state(p)["disabled"])
+    official = {(e["id"], _same_address(e["url"])) for e in _local_catalog(p) if e["official"]}
     out = []
     for root in installed(p):
         folder = os.path.basename(root)
@@ -741,10 +777,15 @@ def plugin_summaries(p):
         except PluginError as e:
             out.append({"id": folder.lower(), "label": "%s (broken)" % folder, "color": "error",
                         "title": folder, "lines": ["This plugin's manifest is broken: %s" % e,
-                                                   "Fix or remove it over SSH: oc-plugin remove %s" % folder]})
+                                                   "Update or remove it, or fix it over SSH."],
+                        "buttons": _buttons(folder, "update", "remove") if ID_RE.match(folder) else []})
             continue
         enabled = m["id"] not in disabled
-        lines = ["Version %s, %s" % (m["version"], "enabled" if enabled else "disabled")]
+        info = git_info(root)
+        # by its address too: any plugin can call itself like an official one
+        ours = info and (m["id"], _same_address(info["origin"])) in official
+        lines = ["%s plugin, version %s, %s" % ("Official" if ours else "Unofficial", m["version"],
+                                                "enabled" if enabled else "disabled")]
         if m.get("author"):
             lines.append("By %s" % m["author"])
         if m.get("description"):
@@ -752,17 +793,18 @@ def plugin_summaries(p):
         parts = _parts(m)
         if parts:
             lines.append("Adds: %s" % "; ".join(parts))
-        info = git_info(root)
         if info:
             lines.append("From %s (%s@%s)" % (info["origin"], info["branch"], info["commit"]))
         else:
             lines.append("Installed from a local folder")
         if m.get("homepage") and (not info or m["homepage"] not in info["origin"]):
             lines.append(m["homepage"])
-        lines.append("ID %s. Manage it over SSH: oc-plugin %s %s, update, remove"
-                     % (m["id"], "disable" if enabled else "enable", m["id"]))
-        out.append({"id": m["id"], "label": "%s %s%s" % (m["name"], m["version"], "" if enabled else " (disabled)"),
-                    "color": "primary" if enabled else "secondary", "title": m["name"], "lines": lines})
+        lines.append("ID: %s" % m["id"])
+        actions = (["update"] if info else []) + ["disable" if enabled else "enable", "remove"]
+        out.append({"id": m["id"], "label": "%s %s%s%s" % (m["name"], m["version"], "" if ours else " (unofficial)",
+                                                            "" if enabled else " (disabled)"),
+                    "color": "" if not enabled else "primary" if ours else "warning", "title": m["name"], "lines": lines,
+                    "buttons": _buttons(m["id"], *actions)})
     for s in out:
         s["label"], s["title"] = _prompt_text(s["label"]), _prompt_text(s["title"])
         s["lines"] = [_prompt_text(l) for l in s["lines"]]
@@ -801,21 +843,29 @@ def market_summaries(p):
         if e.get("note"):
             lines.append(e["note"])
         lines.append(e["url"])
+        actions, on, install = [], None, "install" if e["official"] else "install_unofficial"
         if e["id"] in have:
-            label, color = "%s (installed)" % name, "secondary"
-            lines.append("Installed. Update over SSH: oc-plugin update %s" % e["id"])
+            label, color = "%s (installed)" % name, ""
+            lines.append("Installed.")
+            actions = ["update"]
         elif wrong_host(p, e) and len(problems) == 1:
             label, color = "%s (on the printer)" % name, "error"
-            lines.append("Runs on the printer itself. Install it over SSH on the printer, not on the SBC: "
-                         "oc-plugin install %s" % e["id"])
+            if can_link(p) and (oc_link.load(p) or {}).get("address"):
+                lines.append("Runs on the printer itself, not on the SBC: it's installed there.")
+                actions, on, color = [install], "printer", "primary" if e["official"] else "warning"
+            else:
+                lines.append("Runs on the printer itself. Install it over SSH on the printer, not on the SBC: "
+                             "oc-plugin install %s" % e["id"])
         elif problems:
             label, color = "%s (incompatible)" % name, "error"
             lines.append("Doesn't run on this printer: %s" % "; ".join(problems))
         else:
             label, color = name, "primary" if e["official"] else "warning"
-            lines.append("Install over SSH: oc-plugin install %s" % e["id"])
+            actions = [install]
+        lines.append("ID: %s" % e["id"])
         out.append({"id": e["id"].lower(), "label": _prompt_text(label), "color": color,
-                    "title": _prompt_text(name), "lines": [_prompt_text(l) for l in lines]})
+                    "title": _prompt_text(name), "lines": [_prompt_text(l) for l in lines],
+                    "buttons": _buttons(e["id"], *actions), "ask": not e["official"], "on": on})
     return out
 
 
@@ -1171,6 +1221,9 @@ def _api(p, path, method="GET"):
 def restart(p, services):
     if not services or p.tunneled:
         return
+    if p.later is not None:
+        p.later |= set(services)
+        return
     try:
         state = _api(p, "/printer/objects/query?print_stats=state")["result"]["status"]["print_stats"]["state"]
     except Exception:
@@ -1185,6 +1238,25 @@ def restart(p, services):
                 print("Restarting %s" % s)
             except Exception as e:
                 print("Couldn't restart %s (%s); restart it yourself." % (s, e))
+
+
+def cmd_restart_services(p, a):
+    """The Restart button of the dialogs. Moonraker first: this may end together with Klipper."""
+    p.later = None
+    for name in ("moonraker", "klipper"):
+        if name not in a.services:
+            continue
+        restart(p, {name})
+        if name == "moonraker" and "klipper" in a.services:
+            time.sleep(3)                       # it answers a moment longer
+            end = time.time() + 60
+            while time.time() < end:
+                try:
+                    _api(p, "/server/info")
+                    break
+                except Exception:
+                    time.sleep(1)
+    return 0
 
 
 def services_for(m):
@@ -1654,10 +1726,43 @@ def cmd_sync(p, a):
     return 1 if problems else 0
 
 
+# ---- jobs ----------------------------------------------------------------------
+#
+# --job: started by Klipper for the dialogs and macros (oc_plugin_menu.py), one at a time. It leaves
+# the restarts to a button, as the screen has to say how it went first.
+
+def start_job(p):
+    # Klipper's place on the processor and in memory isn't for this or the programs it starts
+    for undo in (lambda: os.setpriority(os.PRIO_PROCESS, 0, 0),
+                 lambda: os.sched_setaffinity(0, range(os.cpu_count())),
+                 lambda: _write_in_place("/proc/self/oom_score_adj", "0")):
+        try:
+            undo()
+        except OSError:
+            pass
+    os.makedirs(p.plugins, exist_ok=True)
+    lock = open(os.path.join(p.plugins, ".job.lock"), "w")
+    try:
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except OSError:
+        raise PluginError("another plugin is still being installed or updated")
+    for out in (sys.stdout, sys.stderr):
+        if hasattr(out, "reconfigure"):
+            out.reconfigure(line_buffering=True)
+    p.later = set()
+    return lock
+
+
+def _write_in_place(path, text):
+    with open(path, "w") as f:
+        f.write(text)
+
+
 def main(argv=None):
     ap = argparse.ArgumentParser(prog="oc-plugin", description="Install and manage OpenCreator plugins.")
     ap.add_argument("--on", choices=("printer", "sbc"),
                     help="run the command on this one of a linked printer and SBC")
+    ap.add_argument("--job", action="store_true", help=argparse.SUPPRESS)
     sub = ap.add_subparsers(dest="cmd")
     sub.add_parser("list", help="show installed plugins")
     i = sub.add_parser("install", help="install from the catalog, a git URL or a local folder")
@@ -1698,6 +1803,7 @@ def main(argv=None):
     ln.add_argument("address", nargs="?", help="on the SBC: the printer's address")
     ln.add_argument("--remove", action="store_true", help="undo the link on this machine")
     ln.add_argument("--serve", action="store_true", help=argparse.SUPPRESS)
+    sub.add_parser("restart-services").add_argument("services", nargs="+", choices=("klipper", "moonraker"))
     sub.add_parser("boot", help="start every enabled plugin's startup items (run by startup.sh at boot)")
     r.add_argument("--keep-data", action="store_true", help="keep the plugin's data folder")
     for parser in (i, u, r) + tuple(sub.choices[n] for n in ("enable", "disable")):
@@ -1708,14 +1814,19 @@ def main(argv=None):
     cmds = {"list": cmd_list, "install": cmd_install, "update": cmd_update, "remove": cmd_remove,
             "enable": cmd_enable, "disable": lambda p, a: cmd_enable(p, a, False), "sync": cmd_sync,
             "start": cmd_start, "stop": cmd_stop, "restart": cmd_restart, "status": cmd_status, "boot": cmd_boot,
-            "search": cmd_search, "logs": cmd_logs, "moonraker": cmd_moonraker, "link": cmd_link}
+            "search": cmd_search, "logs": cmd_logs, "moonraker": cmd_moonraker, "link": cmd_link,
+            "restart-services": cmd_restart_services}
     if a.cmd not in cmds:
         ap.print_help()
         return 2
     try:
+        lock = start_job(p) if a.job else None
         if a.on and a.on != p.host:
             return run_there(p, argv[argv.index(a.cmd):])
-        return cmds[a.cmd](p, a)
+        code = cmds[a.cmd](p, a)
+        if lock:
+            _write(os.path.join(p.plugins, ".job.json"), json.dumps({"restart": sorted(p.later or ())}))
+        return code
     except PluginError as e:
         print("error: %s" % e, file=sys.stderr)
         return 1
