@@ -16,6 +16,10 @@ import socket
 import time
 import urllib.parse
 
+# Some routers drop a DNS reply when the IPv4 and IPv6 lookups come together ("Could not resolve
+# host"): ask one after the other. git and everything else started from here gets it too.
+os.environ.setdefault("RES_OPTIONS", "single-request-reopen timeout:2 attempts:5")
+
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import oc_config  # noqa: E402
 import oc_link  # noqa: E402
