@@ -42,9 +42,8 @@ INTERFACE_DIR = re.compile(r"^\d+-[\d.]+:(\d+\.\d+)$")
 # Host PWM buzzer, forwarded over the gadget's 5th serial port (USB
 # interface 1.4, ttyUSB4 here / ttyGS4 on the SBC) instead of the
 # network, so it keeps working with no Wi-Fi/LAN on the printer. See
-# ../printer/c5_bridge.py's run_beep_server for the same thing on that
-# tunnel implementation, and klippy/extras/creator5_remote_beeper.py
-# on the SBC side for the other end of the wire protocol.
+# klippy/extras/creator5_remote_beeper.py on the SBC side for the other
+# end of the wire protocol.
 BEEP_IFACE = "1.4"
 BEEP_BAUD = 115200
 BEEP_COMMAND = "cmd_pwm"

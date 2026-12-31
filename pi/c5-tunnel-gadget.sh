@@ -3,9 +3,9 @@
 # configfs. Uses "gser" (two bulk endpoints per port): four CDC-ACM ports
 # need eight IN endpoints, more than the Raspberry Pi's dwc2 controller has.
 # Port n is USB interface n on the printer, which binds it to a usb-serial
-# driver; c5_bridge.py maps ports 0-3 to one MCU each, and port 4
+# driver; c5_socat.py maps ports 0-3 to one MCU each, and port 4
 # (ttyGS4/ttyUSB4, when present) to the beep control channel (see
-# BEEP_SERIAL/the BeepServer in c5_bridge.py and c5_socat.py) so C5_BUZZER
+# run_beep_server in c5_socat.py) so C5_BUZZER
 # works over the USB link itself, without needing the printer's own
 # network/Wi-Fi up.
 #

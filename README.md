@@ -14,7 +14,7 @@ archived.
 ```
 SBC (Klipper, Moonraker, Mainsail)
   /dev/ttyGS0..3  --USB gadget, 4x gser serial-->  printer usbfs bulk endpoints
-                                                   c5_bridge.py + urb_reader
+                                                   c5_socat.py + 4x socat
                                                      ttyS2  mainBoardGD  460800
                                                      ttyS4  heaterBoard  230400
                                                      ttyS5  eBoard       460800
@@ -60,36 +60,15 @@ calibrations and touchscreen streaming are later phases.
 
 ## Printer
 
-Install (printer reachable over SSH as root):
+Install OpenCreator with the
+[OpenCreator Installer](https://opencreatorcfw.github.io/getting-started/) and pick
+**Tunneled**. It copies `printer-socat/` to `/usr/prog/c5-tunnel-socat`, and
+OpenCreator starts the bridge at every boot. See
+[Set up and update the printer](https://opencreatorcfw.github.io/cfw/rpi-klipper/printer-setup/)
+for updates, the bridge's messages and going back.
 
-```sh
-scp -r printer root@<printer-ip>:/usr/prog/c5-tunnel
-ssh root@<printer-ip> sh /usr/prog/c5-tunnel/install.sh
-ssh root@<printer-ip> reboot
-```
-
-`install.sh` backs up the stock `firmwareExe` to
-`/usr/prog/c5-tunnel/firmwareExe.stock` (and prints its SHA-256 next to the
-versioned copy it came from), then puts a launcher script in its place. The
-stock startup script starts the launcher instead, which runs the bridge
-forever. After reboot the touchscreen stays blank.
-
-- Bridge log: `/usr/data/logs/c5-tunnel.log` (previous boot:
-  `c5-tunnel.log.1`). Each port logs `alive` or `wake ok (parity E|N)`,
-  then `waiting for gadget` until the SBC is connected, then
-  `link up /dev/ttyUSBn (1.x)`.
-- Wi-Fi: the launcher joins the networks saved from the stock touchscreen
-  (`/usr/prog/wifi/wpa_supplicant.conf`), as stock `firmwareExe` did. To
-  change networks, return to stock or edit that file.
-- A stock software update replaces the launcher with a new stock
-  `firmwareExe`. Run `install.sh` again afterwards.
-
-Return to stock:
-
-```sh
-ssh root@<printer-ip> sh /usr/prog/c5-tunnel/uninstall.sh   # --purge also deletes /usr/prog/c5-tunnel
-ssh root@<printer-ip> reboot
-```
+- Bridge log: `/usr/data/logs/c5-socat.log`.
+- How the bridge works: [printer-socat/README.md](printer-socat/README.md).
 
 ## SBC
 
@@ -420,8 +399,8 @@ restart Moonraker afterwards with `sudo systemctl restart moonraker`.
 
 ## Development
 
-`printer/test_bridge.py` covers framing, boot-stage wake and the wake rule
-(Linux, uses ptys): `cd printer && python3 -m pytest test_bridge.py`.
+`printer-socat/test_socat.py` covers the bridge (Linux, no printer needed):
+`cd printer-socat && python3 -m unittest -v test_socat`.
 
 Sync the configs from a sibling `opencreator-fs` checkout with
 `python3 tools/sync_configs.py`; `--check` reports drift without writing.

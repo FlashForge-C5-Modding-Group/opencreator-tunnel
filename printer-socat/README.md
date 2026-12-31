@@ -1,7 +1,8 @@
-# Experimental socat MCU tunnel
+# The bridge on the printer
 
-This is a separate, opt-in alternative to `../printer/c5_bridge.py`. It does
-not change that bridge, the Pi gadget setup, or printer configuration.
+Forwards the printer's four MCU UARTs to the SBC. The OpenCreator Installer's
+**Tunneled** option puts it in `/usr/prog/c5-tunnel-socat`, OpenCreator starts
+it, and `oc-tunneled` updates it.
 
 Each of the four `/opt/bin/socat` processes forwards one gadget serial port
 to one MCU UART. A small C observer reads socat's binary trace FIFOs. It
@@ -12,8 +13,6 @@ the relay. The supervisor never opens a UART while socat owns it. It also
 performs an initial MCU probe/wake and remaps gadget interfaces after a USB
 disconnect. Nothing periodically sends wake bytes during a print.
 
-This design reduces Python's data-path work, but socat must copy each stream
-to the observer FIFO, so **lower CPU use is not yet measured or guaranteed**.
 ## Reaching the gadget: usb-serial or usbfs
 
 On FlashForge kernel 2.0.7 (firmware 1.9.9) and older, the supervisor gives
@@ -48,9 +47,9 @@ A USB disconnect (the SBC rebooting) closes the ptys; the link comes back,
 with new ptys, when the gadget reappears. `C5_TUNNEL_USBFS=1` forces usbfs on
 a kernel that does have the drivers, for testing.
 
-## Safe installation
+## Installing by hand
 
-Do this only while idle, with no print active. Copy this folder to
+Only for a printer without OpenCreator; the installer does this for you. Do this only while idle, with no print active. Copy this folder to
 `/usr/prog/c5-tunnel-socat` on the printer, then run:
 
 ```sh
@@ -77,20 +76,12 @@ sh /usr/prog/c5-tunnel-socat/uninstall.sh
 reboot
 ```
 
-Do not run this variant and the original bridge simultaneously; both need
-exclusive ownership of the same UARTs and gadget ports. The existing
-`firmwareExe` startup slot chooses one or the other.
-
 ## Validation before printing
 
 1. Confirm four `socat started` lines in the log and all four MCUs `Ready`
    in Klipper.
 2. While idle, issue `FIRMWARE_RESTART`. Verify the levelboard and other
    boards reconnect. If any fail, roll back before printing.
-3. Compare CPU load with the old bridge using the same print file, noting
-   peak `socat`, `identify_monitor`, and supervisor usage on the printer SoC.
-   Compare Klipper `srtt`, retransmits, and print stalls as well. Do not infer
-   improvement from idle CPU alone.
 
 An installed relay can be running while the Pi still reports MCU timeouts.
 The gadget serial ports need local-carrier mode (`clocal`) and disabled
