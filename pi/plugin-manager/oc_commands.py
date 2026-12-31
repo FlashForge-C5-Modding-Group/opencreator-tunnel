@@ -1,4 +1,4 @@
-# The commands beside oc-plugin that use the link between a tunneled printer and its SBC:
+# The commands beside oc-plugin that use the link between the printer and its SBC:
 #   oc-config-sync                       on the SBC: the settings of both (oc_config.py)
 #   oc-switchscreen happy|helix|grumpy   on the SBC: the printer's touchscreen. The printer's own
 #                                        oc-switchscreen is startup/commands/oc-switchscreen

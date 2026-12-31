@@ -92,9 +92,9 @@ def point_screens(p, address, restart=True):
 
 # ---- the printer's camera -----------------------------------------------------------
 
-def _post(p, path, data):
+def _post(p, path, data, timeout=10):
     req = urllib.request.Request(p.url + path, json.dumps(data).encode(), {"Content-Type": "application/json"})
-    with urllib.request.urlopen(req, timeout=10) as r:
+    with urllib.request.urlopen(req, timeout=timeout) as r:
         return json.load(r)["result"]
 
 
@@ -315,8 +315,8 @@ def move(p, where, address=None):
 
 
 def leaving(p):
-    """Tunneled until now, and not any more after the restart."""
-    return p.tunneled and os.path.exists(TUNNELED) and not os.access(TUNNELED, os.X_OK)
+    """The printer runs Klipper itself, or will after the restart that is coming: the SBC keeps its hands off."""
+    return not p.tunneled or os.path.exists(TUNNELED) and not os.access(TUNNELED, os.X_OK)
 
 
 def settings_newer(p):

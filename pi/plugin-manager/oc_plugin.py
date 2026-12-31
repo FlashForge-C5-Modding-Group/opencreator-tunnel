@@ -879,7 +879,7 @@ def market_summaries(p):
             actions = ["update"]
         elif wrong_host(p, e) and len(problems) == 1:
             label, color = "%s (on the printer)" % name, "error"
-            if can_link(p) and (oc_link.load(p) or {}).get("address"):
+            if (oc_link.load(p) or {}).get("address"):
                 lines.append("Runs on the printer itself, not on the SBC: it's installed there.")
                 actions, on, color = [install], "printer", "primary" if e["official"] else "warning"
             else:
@@ -1020,7 +1020,7 @@ def plugin_env(p, m, root):
     env.update(OC_PLUGIN_ID=m["id"], OC_PLUGIN_DIR=root, OC_PLUGIN_DATA=data, OC_CONFIG_DIR=p.config,
                OC_KLIPPER_DIR=p.klipper, OC_MOONRAKER_URL=p.url, OC_INSTALL_MODE=p.mode,
                OC_TUNNELED="1" if p.tunneled else "", OC_HOST=p.host,
-               OC_PEER_URL="http://127.0.0.1:%d/peer" % oc_link.PORT if can_link(p) and oc_link.load(p) else "",
+               OC_PEER_URL="http://127.0.0.1:%d/peer" % oc_link.PORT if oc_link.load(p) else "",
                PATH=env.get("PATH", "/usr/bin:/bin") + ":/opt/bin")
     return env
 
@@ -1167,21 +1167,15 @@ LINK = {"id": "_link", "startup": [{"name": "server", "exec": "oc-plugin", "type
                                     "args": ["link", "--serve"], "delay": 0}]}
 
 
-def can_link(p):
-    """Only a tunneled printer and its SBC are two machines."""
-    return p.tunneled or p.host == "sbc"
-
-
 def start_link(p):
-    # a printer looks for the SBC on its cable, and an SBC that has a token on the cable waits for it
-    if can_link(p) and not oc_link.turned_off(p) and (p.tunneled or oc_link.load(p) or oc_link.token(p)):
+    # a printer looks for the SBC on its cable, and an SBC that has a token on the cable waits for it.
+    # Most printers that run Klipper themselves have neither a link nor an SBC: nothing starts there
+    if not oc_link.turned_off(p) and (p.tunneled or oc_link.load(p) or oc_link.token(p)):
         start_items(p, LINK, os.path.dirname(os.path.abspath(__file__)))
 
 
 def cmd_link(p, a):
-    """Link a tunneled printer and its SBC, or show the link."""
-    if not can_link(p):
-        raise PluginError("only a tunneled printer and its SBC can be linked; this printer runs Klipper itself")
+    """Link the printer and its SBC, or show the link."""
     if a.serve:
         return oc_link.serve(p, sys.modules[__name__])
     if a.remove:
@@ -1241,8 +1235,6 @@ OTHER = {"sbc": "the printer", "printer": "the SBC"}
 
 def run_there(p, argv):
     """oc-plugin --on: run a command on the other machine."""
-    if not can_link(p):
-        raise PluginError("--on needs a tunneled printer and its SBC; this printer runs Klipper itself")
     link = oc_link.load(p)
     if not link or not link.get("address"):
         raise PluginError("not linked with %s yet; run oc-plugin link" % OTHER[p.host])
@@ -1884,7 +1876,7 @@ def main(argv=None):
                     help="keep the saved SBC if it answers, else look for it on the network and save it")
     mr.add_argument("--scan", action="store_true",
                     help="list every tunnel SBC on the network and pick one")
-    ln = sub.add_parser("link", help="link a tunneled printer and its SBC, or show the link")
+    ln = sub.add_parser("link", help="link the printer and its SBC, or show the link")
     ln.add_argument("address", nargs="?", help="on the SBC: the printer's address")
     ln.add_argument("--remove", action="store_true", help="undo the link on this machine")
     ln.add_argument("--serve", action="store_true", help=argparse.SUPPRESS)

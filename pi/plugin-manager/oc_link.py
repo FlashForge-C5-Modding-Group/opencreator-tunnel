@@ -1,4 +1,4 @@
-# The link between a tunneled printer and its SBC: the same small HTTP server on both, so
+# The link between the printer and its SBC, whichever of them runs Klipper: the same small HTTP server on both, so
 # oc-plugin and the plugins on either one can use the other. Documented on the OpenCreator
 # docs site, "Linking the SBC and the printer".
 #
@@ -246,7 +246,8 @@ def _memory():
     return out
 
 
-def machine(p, oc):
+def machine(p, oc, address):
+    """This machine, for the other one, which reaches it at address."""
     memory = _memory()
     try:
         with open("/proc/uptime") as f:
@@ -255,9 +256,9 @@ def machine(p, oc):
         uptime = None
     out = {"host": p.host, "name": socket.gethostname(), "model": oc.printer_model(p), "uptime": uptime,
            "memory_mb": memory.get("MemTotal"), "memory_free_mb": memory.get("MemAvailable"),
-           "disk_free_mb": shutil.disk_usage(p.plugins).free // (1024 * 1024), "moonraker": p.url}
+           "disk_free_mb": shutil.disk_usage(p.plugins).free // (1024 * 1024), "moonraker": re.sub(r"//(127\.0\.0\.1|localhost)\b", "//" + address, p.url),
+           "klipper": not p.tunneled if p.host == "printer" else not oc_pair.klipper_away(p)}
     if p.host == "printer":
-        # leaving: it restarts any moment, to run Klipper itself
         out.update(leaving=oc_pair.leaving(p), settings_newer=oc_pair.settings_newer(p),
                    restart=oc_pair.restart_needed())
     return out
@@ -275,8 +276,8 @@ def plugins(p, oc):
     return out
 
 
-def beep(data):
-    """Sound the printer's buzzer through the tunnel bridge, which is the only one to drive it."""
+def beep(p, data):
+    """Sound the printer's buzzer through what drives it: Klipper, or the tunnel bridge."""
     kind = "application/json"
     try:
         asked = json.loads(data.decode() or "{}")
@@ -284,6 +285,14 @@ def beep(data):
                 (("duration", 300), ("frequency", 2500), ("level", 100))]
     except (ValueError, TypeError, AttributeError):
         return 400, {"error": "duration (ms), frequency (Hz) and level (0-100) are numbers"}, kind
+    if not p.tunneled:
+        try:
+            oc_pair._post(p, "/printer/gcode/script", {
+                "script": "C5_BUZZER DURATION=%d FREQUENCY=%d LEVEL=%d" % tuple(tone)},
+                timeout=4 + min(max(tone[0], 0), 30000) / 1000.)
+        except (OSError, ValueError, KeyError) as e:
+            return 502, {"error": "Klipper didn't sound the buzzer: %s" % e}, kind
+        return 200, {"ok": True}, kind
     try:
         with socket.create_connection(("127.0.0.1", BEEP_PORT), timeout=4) as s:
             s.sendall(b"BEEP DURATION=%d FREQUENCY=%d LEVEL=%d\n" % tuple(tone))
@@ -371,7 +380,8 @@ class Server(ThreadingMixIn, HTTPServer):
             try:
                 there = self.hello()
             except LinkError:
-                if self.p.tunneled:
+                if self.p.tunneled or self.p.host == "printer" \
+                        and self.oc.print_state(self.p) not in ("printing", "paused", None):
                     self.look_for_sbc()
             except Exception as e:
                 print("%s: %s" % (type(e).__name__, e))
@@ -412,9 +422,10 @@ class Server(ThreadingMixIn, HTTPServer):
                 print("%s: %s: %s" % (what, type(e).__name__, e))
 
     def look_for_sbc(self):
-        """On the printer, without a link that works: the SBC at the other end of the cable."""
-        shared = token(self.p)
-        if not shared or turned_off(self.p) or time.monotonic() < self.search_at:
+        """On the printer, without a link that works: the SBC that has the same key, at another address
+        by now, or the one at the other end of the cable."""
+        shared, known = token(self.p), self.link() or {}
+        if not (shared or known.get("address")) or turned_off(self.p) or time.monotonic() < self.search_at:
             return False
         first = re.match(r"https?://([^/:]+)", self.oc._first_line(self.p.url_file))
         seen = set()
@@ -424,6 +435,12 @@ class Server(ThreadingMixIn, HTTPServer):
                 if address in seen:
                     continue
                 seen.add(address)
+                if known.get("address") and self.same_key(known, address):
+                    print("found the SBC again at %s" % address)
+                    self.search_wait = 1
+                    return True
+                if not shared:
+                    continue
                 try:
                     link = pair(shared, address, self.server_port)
                 except LinkError as e:
@@ -438,6 +455,16 @@ class Server(ThreadingMixIn, HTTPServer):
         self.search_at = time.monotonic() + self.search_wait * 60 - 5
         self.search_wait = min(self.search_wait * 2, SEARCH_MOST)
         return False
+
+    def same_key(self, link, address):
+        """Is the machine this printer was linked with at address now? Then the link goes on there."""
+        port = link.get("port") or PORT
+        try:
+            call_json(dict(link, address=address, port=port), self.p.host, "GET", "/link/status", timeout=8)
+        except LinkError:
+            return False
+        self.met(address, port)
+        return True
 
     def paired(self, data, address):
         """On the SBC: the printer at the other end of the cable wants to link. (status, answer)"""
@@ -596,13 +623,12 @@ class Handler(BaseHTTPRequestHandler):
         if what == ("POST", "/link/hello"):
             port = json.loads(data.decode()).get("port")
             server.met(self.client_address[0], port if isinstance(port, int) and 0 < port < 65536 else PORT)
-            return 200, machine(server.p, server.oc), kind
-        if what == ("GET", "/link/status"):
-            return 200, machine(server.p, server.oc), kind
+        if what in (("POST", "/link/hello"), ("GET", "/link/status")):
+            return 200, machine(server.p, server.oc, self.connection.getsockname()[0]), kind
         if what == ("GET", "/link/plugins"):
             return 200, plugins(server.p, server.oc), kind
-        if what == ("POST", "/link/beep") and server.p.tunneled:
-            return beep(data)
+        if what == ("POST", "/link/beep") and server.p.host == "printer":
+            return beep(server.p, data)
         if what == ("GET", "/link/config"):
             return 200, oc_config.gather(server.p), kind
         if what == ("POST", "/link/config") and server.p.tunneled:
@@ -624,6 +650,8 @@ class Handler(BaseHTTPRequestHandler):
             if what == ("POST", "/link/settings-taken"):
                 oc_pair.settings_taken(server.p)
                 return 200, {"ok": True}, kind
+        if server.p.host == "printer" and self.path in ("/link/config", "/link/move"):
+            return 409, {"error": "the printer runs Klipper itself now, so its own settings count"}, kind
         if what == ("POST", "/link/away") and server.p.host == "sbc":
             return server.take_away() + (kind,)
         if what == ("POST", "/link/run"):
