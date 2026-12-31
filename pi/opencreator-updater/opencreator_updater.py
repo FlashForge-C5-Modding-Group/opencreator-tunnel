@@ -1623,8 +1623,9 @@ class PiUpdater(Updater):
         self.klipper = Path(os.environ.get("OC_UPDATER_KLIPPER_DIR", str(home / "klipper")))
         kw.setdefault("moonraker", os.environ.get("OC_UPDATER_MOONRAKER_API", MOONRAKER))
         super().__init__(config, repo, "pi/config", patterns=("**/*.cfg", ".fluidd-theme/*"), **kw)
-        plugins = Path(os.environ.get("OC_PLUGINS_DIR", str(home / "opencreator-plugins")))
-        self.restart_dir = plugins if plugins.is_dir() else None
+        # The folder can be anywhere: the one that oc-plugin put in its config for Klipper
+        menu = re.search(r"^path: *(.+)/\.menu\.json *$", self._read(self.config / "plugins" / "_oc-plugins.cfg"), re.M)
+        self.restart_dir = Path(menu.group(1)) if menu else None
 
     def pull_klipper(self) -> bool:
         if not (self.klipper / ".git").is_dir():

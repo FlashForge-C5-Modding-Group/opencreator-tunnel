@@ -404,7 +404,8 @@ class PluginMenu:
             with open(self.log, "wb") as log:
                 # not in its own folder: a folder there with the plugin's name would be installed instead
                 self.job = subprocess.Popen(["sh", OC_PLUGIN, "--job"] + args, cwd=os.path.dirname(OC_PLUGIN),
-                                            env=dict(os.environ, OC_PROGRAM=program),
+                                            env=dict(os.environ, OC_PROGRAM=program,
+                                                     **self._json(self.path).get("folders", {})),
                                             stdin=subprocess.DEVNULL, stdout=log, stderr=subprocess.STDOUT,
                                             start_new_session=True)
         except OSError as e:

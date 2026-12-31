@@ -917,7 +917,10 @@ def write_menu(p):
     """What the OC_PLUGINS and OC_PLUGIN_MARKET dialogs show, and their config."""
     if p.tunneled:
         return                                  # Klipper is on the SBC
-    _write(p.menu, json.dumps({"plugins": plugin_summaries(p), "market": market_summaries(p)}))
+    # The folders: Klipper wasn't started with them, and the dialogs' jobs need the same ones as here
+    _write(p.menu, json.dumps({"plugins": plugin_summaries(p), "market": market_summaries(p), "folders": {
+        "OC_PLUGINS_DIR": p.plugins, "OC_KLIPPER_DIR": p.klipper, "OC_CONFIG_DIR": p.config,
+        "OC_MOONRAKER_DIR": p.moonraker}}))
     _write(os.path.join(p.klipper_cfg, MENU),
            "# Written by oc-plugin at every sync; edits are replaced. OC_PLUGINS shows the plugins,"
            " OC_PLUGIN_MARKET the catalog.\n" + (_menu_config(p) if _link_menu(p) else ""))
