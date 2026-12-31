@@ -2,9 +2,9 @@
 # OpenCreator plugin manager; documented on the OpenCreator docs site, Plugins page.
 #
 # This file may be distributed under the terms of the GNU GPLv3 license.
-import argparse
+#
+# The link's server (oc_serve.py) keeps this module loaded: what only a command needs is imported there.
 import fcntl
-import io
 import json
 import os
 import re
@@ -12,14 +12,9 @@ import shutil
 import signal
 import subprocess
 import sys
-import tarfile
-import tempfile
 import socket
 import time
-import urllib.error
 import urllib.parse
-import urllib.request
-from concurrent.futures import ThreadPoolExecutor
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import oc_config  # noqa: E402
@@ -387,6 +382,7 @@ def runs_on_text(item):
 # ---- tunneled: finding the SBC's Moonraker ----------------------------------------
 
 def _get_json(url, timeout):
+    import urllib.request
     with urllib.request.urlopen(url, timeout=timeout) as r:
         return json.load(r)
 
@@ -459,6 +455,7 @@ def sbc_name(url):
 
 def find_tunnels(own=None):
     """[(url, hostname)] of every OpenCreator tunnel SBC on the printer's own networks."""
+    from concurrent.futures import ThreadPoolExecutor
     ips = candidates(local_networks() if own is None else own)
     with ThreadPoolExecutor(64) as pool:
         found = [ip for ip, ok in zip(ips, pool.map(_port_open, ips)) if ok]
@@ -558,6 +555,9 @@ def _catalog_text(entries):
 
 
 def _fetch_repo_catalog(url):
+    import io
+    import tarfile
+    import urllib.request
     m = re.match(r"^https?://github\.com/([A-Za-z0-9_.-]+)/([A-Za-z0-9_.-]+?)(?:\.git)?/?$", url)
     if not m:
         raise PluginError("plugin catalog URL must be a GitHub repository or a .json file: %s" % url)
@@ -595,6 +595,7 @@ def _fetch_repo_catalog(url):
 
 
 def load_catalog(p):
+    import urllib.request
     if not re.match(r"https?://", p.catalog):
         if os.path.isdir(p.catalog):
             return _read_catalog_dir(p.catalog)
@@ -643,6 +644,7 @@ def write_state(p, s):
 
 
 def _write(path, text):
+    import tempfile
     os.makedirs(os.path.dirname(path), exist_ok=True)
     fd, tmp = tempfile.mkstemp(dir=os.path.dirname(path), prefix=".oc-")
     with os.fdopen(fd, "w") as f:
@@ -1176,8 +1178,6 @@ def start_link(p):
 
 def cmd_link(p, a):
     """Link the printer and its SBC, or show the link."""
-    if a.serve:
-        return oc_link.serve(p, sys.modules[__name__])
     if a.remove:
         stop_items(p, LINK["id"])
         oc_link.save(p, {"off": True})          # nor by themselves; oc-plugin link does it again
@@ -1252,6 +1252,7 @@ def run_there(p, argv):
 # ---- restarts ----------------------------------------------------------------
 
 def _api(p, path, method="GET"):
+    import urllib.request
     req = urllib.request.Request(p.url + path, method=method, data=b"" if method == "POST" else None)
     with urllib.request.urlopen(req, timeout=10) as r:
         return json.load(r)
@@ -1385,6 +1386,7 @@ def cmd_install(p, a):
             print("note: %s is unofficial: not made or checked by OpenCreator. Unofficial plugins can be dangerous "
                   "and can prevent printing" % entry["id"])
     os.makedirs(p.plugins, exist_ok=True)
+    import tempfile
     work = tempfile.mkdtemp(dir=p.plugins, prefix=".install-")
     try:
         # named like the source: a ZMOD plugin's id is its repo name
@@ -1451,6 +1453,8 @@ def follow_move(root):
     old = info and GITHUB_RE.match(info["origin"])
     if not old:
         return
+    import urllib.error
+    import urllib.request
     req = urllib.request.Request("https://github.com/" + old.group(1), method="HEAD")
     try:
         with urllib.request.urlopen(req, timeout=10) as r:
@@ -1836,6 +1840,7 @@ def _write_in_place(path, text):
 
 
 def main(argv=None):
+    import argparse
     ap = argparse.ArgumentParser(prog="oc-plugin", description="Install and manage OpenCreator plugins.")
     ap.add_argument("--on", choices=("printer", "sbc"),
                     help="run the command on this one of a linked printer and SBC")
@@ -1879,7 +1884,6 @@ def main(argv=None):
     ln = sub.add_parser("link", help="link the printer and its SBC, or show the link")
     ln.add_argument("address", nargs="?", help="on the SBC: the printer's address")
     ln.add_argument("--remove", action="store_true", help="undo the link on this machine")
-    ln.add_argument("--serve", action="store_true", help=argparse.SUPPRESS)
     sub.add_parser("restart-services").add_argument("services", nargs="+", choices=("klipper", "moonraker"))
     sub.add_parser("boot", help="start every enabled plugin's startup items (run by startup.sh at boot)")
     r.add_argument("--keep-data", action="store_true", help="keep the plugin's data folder")

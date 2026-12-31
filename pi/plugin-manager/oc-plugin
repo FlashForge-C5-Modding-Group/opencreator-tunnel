@@ -14,6 +14,7 @@ while [ -L "$SELF" ]; do
 done
 HERE=$(cd "$(dirname "$SELF")" && pwd)
 PROGRAM=$HERE/${OC_PROGRAM:-oc_plugin.py}  # or oc_commands.py, for the commands in there
+[ "$1 $2" = "link --serve" ] && PROGRAM=$HERE/oc_serve.py
 export PATH=$PATH:/opt/bin
 for py in /usr/data/python-hf/bin/python3 /usr/data/opencreator/klipper/klippy-env/bin/python python3; do
     if command -v "$py" >/dev/null 2>&1; then

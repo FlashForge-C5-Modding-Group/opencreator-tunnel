@@ -17,7 +17,6 @@ import http.client
 import json
 import os
 import re
-import secrets
 import shutil
 import socket
 import subprocess
@@ -120,7 +119,7 @@ class Challenges:
         self.given = collections.OrderedDict()
 
     def new(self):
-        challenge = secrets.token_hex(16)
+        challenge = os.urandom(16).hex()
         with self.lock:
             self.given[challenge] = time.monotonic()
             while len(self.given) > self.limit:
@@ -190,7 +189,7 @@ def token(p):
 
 
 def _secret():
-    mine = secrets.randbits(256) | 1 << 255
+    mine = int.from_bytes(os.urandom(32), "big") | 1 << 255
     return mine, "%x" % pow(2, mine, PRIME)
 
 
@@ -380,7 +379,7 @@ class Server(ThreadingMixIn, HTTPServer):
             try:
                 there = self.hello()
             except LinkError:
-                if self.p.tunneled or self.p.host == "printer" \
+                if self.p.tunneled or self.p.host == "printer" and time.monotonic() >= self.search_at \
                         and self.oc.print_state(self.p) not in ("printing", "paused", None):
                     self.look_for_sbc()
             except Exception as e:

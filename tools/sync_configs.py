@@ -68,6 +68,8 @@ EXTRA_FILES = (
      "pi/plugin-manager/oc_plugin_menu.py"),
     ("fs/usr/data/opencreator/plugin-manager/oc_link.py",
      "pi/plugin-manager/oc_link.py"),
+    ("fs/usr/data/opencreator/plugin-manager/oc_serve.py",
+     "pi/plugin-manager/oc_serve.py"),
     ("fs/usr/data/opencreator/plugin-manager/oc_config.py",
      "pi/plugin-manager/oc_config.py"),
     ("fs/usr/data/opencreator/plugin-manager/oc_commands.py",

@@ -12,7 +12,6 @@ import signal
 import subprocess
 import threading
 import time
-import urllib.request
 
 import oc_config
 
@@ -93,12 +92,14 @@ def point_screens(p, address, restart=True):
 # ---- the printer's camera -----------------------------------------------------------
 
 def _post(p, path, data, timeout=10):
+    import urllib.request
     req = urllib.request.Request(p.url + path, json.dumps(data).encode(), {"Content-Type": "application/json"})
     with urllib.request.urlopen(req, timeout=timeout) as r:
         return json.load(r)["result"]
 
 
 def _camera_answers(address):
+    import urllib.request
     try:
         with urllib.request.urlopen("http://%s:%d/?action=snapshot" % (address, CAMERA_PORT), timeout=8) as r:
             return r.read(2) == b"\xff\xd8"
