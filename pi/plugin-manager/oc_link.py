@@ -259,7 +259,7 @@ def machine(p, oc, address):
            "klipper": not p.tunneled if p.host == "printer" else not oc_pair.klipper_away(p)}
     if p.host == "printer":
         out.update(leaving=oc_pair.leaving(p), settings_newer=oc_pair.settings_newer(p),
-                   restart=oc_pair.restart_needed())
+                   restart=oc_pair.restart_needed(), stock_totals=oc_pair.stock_totals())
     return out
 
 

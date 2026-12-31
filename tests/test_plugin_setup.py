@@ -54,10 +54,13 @@ class PluginSetupTest(unittest.TestCase):
         for name in ("oc-config-sync", "oc-switchscreen", "oc-switchhost printer"):
             r = subprocess.run([str(self.command.parent / name.split()[0])] + name.split()[1:], env=self.env, stderr=subprocess.PIPE, universal_newlines=True)
             self.assertIn("not linked with the printer yet", r.stderr)
+        component = self.home / "moonraker/moonraker/components/opencreator_history.py"
+        self.assertEqual(component.resolve(), (REPO / "pi/moonraker/opencreator_history.py").resolve())
         log = (self.tmp / "systemctl.log").read_text()
         self.assertIn("enable oc-plugins.service", log)
         self.assertNotIn("restart", log)               # a print may be running
         self.assertEqual(self.setup(), (0, ""))
+        self.assertEqual((self.config / "moonraker.conf").read_text().count("[opencreator_history]"), 1)
 
     def test_auto_without_passwordless_sudo_changes_nothing(self):
         self.fake("sudo", "exit 1")

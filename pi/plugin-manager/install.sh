@@ -45,6 +45,12 @@ PLUGINS=$(folder OC_PLUGINS_DIR "$HOME/opencreator-plugins")
 [ -d "$MOONRAKER/moonraker/components" ] || fail "Moonraker not found at $MOONRAKER (set OC_MOONRAKER_DIR)"
 [ -f "$CONFIG/printer.cfg" ] || fail "no printer.cfg in $CONFIG (set OC_CONFIG_DIR)"
 
+# Moonraker reads it at its next start: the print hours from before OpenCreator
+history=$MOONRAKER/moonraker/components/opencreator_history.py
+[ -e "$history" ] || ln -sf "$HERE/../moonraker/opencreator_history.py" "$history"
+grep -q '^\[opencreator_history\]' "$CONFIG/moonraker.conf" ||
+    printf '\n[opencreator_history]\n' >> "$CONFIG/moonraker.conf"
+
 tmp=$(mktemp -d)
 trap 'rm -rf "$tmp"' 0
 changed=0

@@ -20,6 +20,7 @@ TUNNELED = ROOT + "/usr/data/opencreator/tunneled/tunneled.sh"
 OC_TUNNELED = ROOT + "/usr/data/opencreator/tunneled/oc-tunneled"
 INSTALL_STATE = ROOT + "/usr/data/opencreator/install.json"
 SCREEN_DIRS = ROOT + "/usr/data"
+STOCK_TOTALS = ROOT + "/usr/data/firmwareRes/config/total.json"
 CAMERA_PORT = 8080
 UPDATE_TIMEOUT = 1800
 TRY_AGAIN = 6 * 3600        # an update of the printer that didn't work
@@ -222,6 +223,15 @@ def restart_needed():
                 open("/proc/sys/kernel/random/boot_id") as boot:
             state = json.load(f)
             return "reboot" if "reboot" in state and state["boot"] == boot.read().strip() else None
+    except (OSError, ValueError, KeyError, TypeError):
+        return None
+
+
+def stock_totals():
+    """What FlashForge's firmware printed on this printer: [minutes, mm of filament], or None."""
+    try:
+        totals = json.JSONDecoder().raw_decode(oc_config._read(STOCK_TOTALS).lstrip())[0]     # a comment follows
+        return [int(totals["printTotalTime"]), int(totals["printTotalFilament"])]
     except (OSError, ValueError, KeyError, TypeError):
         return None
 

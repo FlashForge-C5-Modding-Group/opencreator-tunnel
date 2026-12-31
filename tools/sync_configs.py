@@ -54,6 +54,8 @@ EXTRA_FILES = (
      "pi/moonraker/vfa_graph.py"),
     ("fs/usr/data/opencreator/moonraker/opencreator_3mf.py",
      "pi/moonraker/opencreator_3mf.py"),
+    ("fs/usr/data/opencreator/moonraker/opencreator_history.py",
+     "pi/moonraker/opencreator_history.py"),
     ("fs/usr/data/opencreator/moonraker/opencreator_cancel.py",
      "pi/moonraker/opencreator_cancel.py"),
     ("fs/usr/data/opencreator/fluidd/macros.json",
