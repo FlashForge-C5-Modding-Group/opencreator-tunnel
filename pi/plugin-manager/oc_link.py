@@ -258,7 +258,8 @@ def machine(p, oc):
            "disk_free_mb": shutil.disk_usage(p.plugins).free // (1024 * 1024), "moonraker": p.url}
     if p.host == "printer":
         # leaving: it restarts any moment, to run Klipper itself
-        out.update(leaving=oc_pair.leaving(p), settings_newer=oc_pair.settings_newer(p))
+        out.update(leaving=oc_pair.leaving(p), settings_newer=oc_pair.settings_newer(p),
+                   restart=oc_pair.restart_needed())
     return out
 
 
@@ -398,7 +399,8 @@ class Server(ThreadingMixIn, HTTPServer):
         for what, do in (("Klipper", lambda: oc_pair.come_back(self.p, self.oc, ask, there)),
                          ("settings", follower.look),
                          ("camera", lambda: oc_pair.add_camera(self.p, self.oc, self.link()["address"])),
-                         ("update", lambda: oc_pair.update_printer(self.p, self.oc, ask, commit))):
+                         ("update", lambda: oc_pair.update_printer(self.p, self.oc, ask, commit)),
+                         ("restart", lambda: oc_pair.note_printer(self.p, there))):
             if what == "settings" and not ready:
                 continue                # the printer's are newer
             try:

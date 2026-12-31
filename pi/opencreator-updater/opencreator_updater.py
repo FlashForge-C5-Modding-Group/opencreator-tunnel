@@ -332,6 +332,10 @@ def boot_id() -> str:
         return ""
 
 
+# What takes a restart before it is used, by the folder it is in: the rest is read when it runs
+RESTART_FOR = {"mcu-flash": None, "fluidd": None, "plugin-manager": "klipper"}      # any other: "reboot"
+
+
 def _tuples(value):
     """JSON lists back into the tuples they were saved from."""
     return tuple(_tuples(v) for v in value) if isinstance(value, list) else value
@@ -355,6 +359,8 @@ class Updater:
         self.out = out
         self._history = None      # (repo path, complete?) once looked up this run
         self._work = None
+        self.restart_dir = None     # where oc_plugin_menu.py looks for what needs a restart
+        self._needs = set()         # "config", "klipper" (its code) or "reboot" (the printer)
         self._restarted_for = None  # a conflicted commit is re-merged every minute
         self._conflicted = None     # (head, config state) of the last conflicted merge
         self._transient = False
@@ -750,6 +756,26 @@ class Updater:
         if head:
             write_atomic(self.applied, (head + "\n").encode())
 
+    def note_restart(self):
+        """Leave what has to restart for this update, and when that was, for the warnings and the
+        dialog of oc_plugin_menu.py. In seconds since boot: a printer's clock can jump."""
+        if not self._needs or self.restart_dir is None:
+            return
+        path = Path(self.restart_dir) / ".restart.json"
+        try:
+            state = json.loads(path.read_text())
+        except (OSError, ValueError):
+            state = {}
+        if state.get("boot") != boot_id():
+            state = {"boot": boot_id()}
+        state.update({need: round(uptime(), 2) for need in self._needs})
+        try:
+            path.parent.mkdir(exist_ok=True)
+            write_atomic(path, json.dumps(state).encode(), 0o644)
+            self._needs.clear()
+        except OSError as e:
+            self.log("can't note the restart this needs: %s" % e)
+
     def restart_klipper(self, conflicts):
         # Always the service, so updated Klipper code is loaded too. Conflicted
         # files are left as they were, so they still load.
@@ -899,6 +925,7 @@ class SocUpdater(Updater):
         self._retry = Backoff(uptime)
         self._kalico_retry = Backoff(uptime)
         self.loopscript_applied = self.ocdir / ".loopscript-commit"
+        self.restart_dir = self.ocdir / "plugins"
         self.nginx = NGINX_CONF_D
         self.grumpyscreen = GRUMPYSCREEN_DIR
         self.profile_link = PROFILE_LINK
@@ -1002,6 +1029,7 @@ class SocUpdater(Updater):
             shutil.rmtree(old, ignore_errors=True)
             self.log("loopscript %s: updated" % part)
             changed = True
+            self._needs.add(RESTART_FOR.get(part, "reboot"))
             if part == "startup":
                 self.repair_moonraker_repo()
                 self.install_login()
@@ -1023,6 +1051,7 @@ class SocUpdater(Updater):
             shutil.copy2(str(conf), str(dest))
             self.log("nginx %s: updated" % conf.name)
             changed = True
+            self._needs.add("reboot")
         # Only while the LoopScript launcher (a shell script, not FlashForge's
         # ELF) is in place, so a rollback to stock is never undone.
         launcher = self.ocdir / "firmware" / "firmwareExe"
@@ -1032,6 +1061,7 @@ class SocUpdater(Updater):
                 write_atomic(self.firmware_exe, launcher.read_bytes(), 0o755)
                 self.log("firmwareExe: updated")
                 changed = True
+                self._needs.add("reboot")
         except OSError as e:
             self.log("firmwareExe: update failed: %s" % e)
         # Only where FlashForge's module folder exists, i.e. on the printer.
@@ -1042,8 +1072,10 @@ class SocUpdater(Updater):
                 write_atomic(self.early_hook, hook.read_bytes(), 0o755)
                 self.log("driver.sh: updated")
                 changed = True
+                self._needs.add("reboot")
         except OSError as e:
             self.log("driver.sh: update failed: %s" % e)
+        self._needs.discard(None)
         os.sync()
         if changed:
             try:
@@ -1060,8 +1092,8 @@ class SocUpdater(Updater):
         if not script.is_file():
             return
         try:
-            r = subprocess.run(["sh", str(script), "live"], stdout=subprocess.PIPE,
-                               stderr=subprocess.STDOUT, timeout=60)
+            r = subprocess.run(["sh", str(script), "live"], stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                               timeout=60, env=dict(os.environ, OC_NOTES_RESTART="1"))
             for line in r.stdout.decode(errors="replace").splitlines():
                 self.log(line)
         except (OSError, subprocess.TimeoutExpired) as e:
@@ -1129,6 +1161,8 @@ class SocUpdater(Updater):
                 self.repo / self.template_rel, urgent=urgent, force_files=force_files)
             self.repair_heater_control()
             self.record_success(conflicts, head)
+            if changed:
+                self._needs.add("config")
         finally:
             self.cleanup()
         self._conflicted = (head, self.config_state()) if conflicts and not self._transient else None
@@ -1158,6 +1192,7 @@ class SocUpdater(Updater):
         write_atomic(self.loopscript_applied, (head + "\n").encode())
         if mcu:
             self.queue_tunneled_mcu()
+        self.note_restart()
         return True
 
     # ---- Kalico -----------------------------------------------------------------
@@ -1205,6 +1240,7 @@ class SocUpdater(Updater):
             after = self.git("rev-parse", "FETCH_HEAD", cwd=self.klipper).decode().strip()
             if after != before:
                 self.git("reset", "--quiet", "--hard", "FETCH_HEAD", cwd=self.klipper)
+                self._needs.add("klipper")
         except UpdateError as e:
             wait = self._kalico_retry.failed(head)
             self.log("Kalico: not updated (%s); trying again in %s" % (e, minutes(wait)))
@@ -1483,6 +1519,7 @@ class SocUpdater(Updater):
         except Exception as e:
             self._again = True
             self.log("MCU firmware update failed: %s" % e)
+        self.note_restart()
         return ok
 
     def handle_request(self, mode, force_commits=()):
@@ -1586,6 +1623,8 @@ class PiUpdater(Updater):
         self.klipper = Path(os.environ.get("OC_UPDATER_KLIPPER_DIR", str(home / "klipper")))
         kw.setdefault("moonraker", os.environ.get("OC_UPDATER_MOONRAKER_API", MOONRAKER))
         super().__init__(config, repo, "pi/config", patterns=("**/*.cfg", ".fluidd-theme/*"), **kw)
+        plugins = Path(os.environ.get("OC_PLUGINS_DIR", str(home / "opencreator-plugins")))
+        self.restart_dir = plugins if plugins.is_dir() else None
 
     def pull_klipper(self) -> bool:
         if not (self.klipper / ".git").is_dir():
@@ -1611,15 +1650,19 @@ class PiUpdater(Updater):
             head = None
         try:
             force_files = self.force_files(force_commits) if force_commits else ()
-            _, conflicts = self.merge_configs(
+            changed, conflicts = self.merge_configs(
                 self.repo / self.template_rel, urgent=self.urgent(), force_files=force_files)
             self.repair_heater_control()
             self.record_success(conflicts, head)
         finally:
             self.cleanup()
-        self.pull_klipper()
+        if self.pull_klipper():
+            self._needs.add("klipper")
+        if changed:
+            self._needs.add("config")
         if restart:
             self.restart_klipper(conflicts)
+            self.note_restart()
         return 1 if conflicts else 0
 
 
@@ -1666,6 +1709,8 @@ def main(argv=None):
             u.sync_kalico()
         if not a.config_dir and not a.no_mcu:
             u.sync_mcu()
+        if not a.config_dir:
+            u.note_restart()
         return 0
     if a.tick:
         u.run_tick()

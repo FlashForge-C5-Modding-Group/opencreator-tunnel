@@ -208,7 +208,28 @@ def update_printer(p, oc, call, commit):
         oc.say(p, "The printer was updated too. Its boards have new firmware waiting: switch the printer off and on "
                   "when nothing is printing.")
     elif there.get("reboot"):
-        oc.say(p, "The printer was updated too. Restart it when nothing is printing to use all of it.")
+        oc.say(p, "The printer was updated too. Restart it when nothing is printing to finish the update.")
+
+
+def restart_needed():
+    """On the printer: "power" when its boards have firmware waiting, "reboot" after an update of
+    its own files, or None."""
+    if os.path.exists(ROOT + "/usr/data/opencreator/mcu-flash-pending/flash.sh"):
+        return "power"
+    try:
+        with open(ROOT + "/usr/data/opencreator/plugins/.restart.json") as f, \
+                open("/proc/sys/kernel/random/boot_id") as boot:
+            state = json.load(f)
+            return "reboot" if "reboot" in state and state["boot"] == boot.read().strip() else None
+    except (OSError, ValueError, KeyError, TypeError):
+        return None
+
+
+def note_printer(p, there):
+    """On the SBC: what the printer said, for the warning in the web page (oc_plugin_menu.py)."""
+    need = {"need": there.get("restart")}
+    if _state(p, ".printer-restart.json") != need:
+        _save(p, ".printer-restart.json", need)
 
 
 # ---- moving Klipper --------------------------------------------------------------------

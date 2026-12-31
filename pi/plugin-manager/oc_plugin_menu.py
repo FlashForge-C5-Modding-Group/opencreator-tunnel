@@ -1,6 +1,7 @@
 # The OC_PLUGINS and OC_PLUGIN_MARKET dialogs, and installing, updating and removing
 # plugins from them and from the OC_PLUGIN_* macros. Also switchscreen, switchhost, and
-# OC_CONFIG_SYNC of an SBC, which oc_commands.py does. A Klipper module that oc-plugin sync
+# OC_CONFIG_SYNC of an SBC, which oc_commands.py does. And what has to restart before an update
+# or a plugin is used: a warning for as long as it is so, and a dialog once. A Klipper module that oc-plugin sync
 # links and configures; see write_menu in oc_plugin.py.
 #
 # What they list is read from a file each time a dialog opens: as macro variables it
@@ -22,7 +23,37 @@ ID_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{1,40}$")
 PRINTER = "/usr/data/opencreator/"      # where this is on the printer
 LOOK_EVERY = 0.5
 MOST_LINES = 8
+LOOK_AFTER = 30.        # after a start, and then
+LOOK_RESTART = 10.
+# What to say, and the button that does it. The first one that is true for this machine counts;
+# an SBC has one for the printer and one for itself.
+RESTARTS = {
+    "power": ("The printer's boards have to be updated. Switch the printer off, wait 10 seconds and switch it on "
+              "again. A restart isn't enough. Then leave it on for a few minutes, until they are done.", None),
+    "reboot": ("OpenCreator was updated. Restart the printer to finish the update.",
+               "Restart the printer|_OC_RESTART WHAT=reboot|primary"),
+    "printer": ("The printer was updated too. Switch it off and on to finish the update.", None),
+    "klipper": ("OpenCreator was updated. Restart Klipper to finish the update.",
+                "Restart Klipper|_OC_RESTART WHAT=klipper|primary"),
+    "plugins": ("A plugin was changed. Restart to finish it.", "Restart to finish|OC_PLUGIN_RESTART|primary"),
+}
 SCREENS = (("happy", "HappyScreen"), ("helix", "HelixScreen"), ("grumpy", "GrumpyScreen"))
+
+
+def _uptime():
+    return time.clock_gettime(time.CLOCK_BOOTTIME)
+
+
+def _process_start():
+    """When this process began, in seconds since boot. RESTART reads the configs again, but only
+    a new process has new code."""
+    with open("/proc/self/stat") as f:
+        return int(f.read().rpartition(")")[2].split()[19]) / os.sysconf("SC_CLK_TCK")
+
+
+def _boot_id():
+    with open("/proc/sys/kernel/random/boot_id") as f:
+        return f.read().strip()
 
 
 class PluginMenu:
@@ -41,6 +72,12 @@ class PluginMenu:
         self.back = ()              # the button that leads back to where it was started
         self.said = 0               # how much of its log has been shown
         self.waiting = []           # services that have to restart before a change works
+        self.updated = os.path.join(folder, ".restart.json")            # left by opencreator_updater.py
+        self.of_printer = os.path.join(folder, ".printer-restart.json")  # by oc_pair.py, on an SBC
+        self.loaded = _uptime()
+        self.warned = []            # its entries among Klipper's own warnings
+        self.told = None            # what the dialog was shown for
+        self.printer.register_event_handler("klippy:ready", self._ready)
         for name, handler in (("_OC_PLUGIN_LIST", self.cmd_list),
                               ("OC_PLUGIN_INFO", self.cmd_info),
                               ("_OC_PLUGIN_MARKET_LIST", self.cmd_market),
@@ -52,6 +89,7 @@ class PluginMenu:
                               ("OC_PLUGIN_ENABLE", self.cmd_enable),
                               ("OC_PLUGIN_DISABLE", self.cmd_disable),
                               ("OC_PLUGIN_RESTART", self.cmd_restart),
+                              ("_OC_RESTART", self.cmd_restart_updated),
                               ("_OC_SWITCHSCREEN", self.cmd_screen),
                               ("_OC_SWITCHHOST", self.cmd_host),
                               ("_OC_CONFIG_SYNC", self.cmd_config_sync),
@@ -192,6 +230,79 @@ class PluginMenu:
         if not self.waiting:
             raise gcmd.error("No plugin is waiting for a restart")
         self._start(gcmd, "Restarting %s" % " and ".join(self.waiting), ["restart-services"] + self.waiting)
+        self.waiting = []
+
+    # ---- what has to restart
+
+    def _ready(self):
+        self.told = None
+        self.reactor.register_timer(self._look_restart, self.reactor.monotonic() + LOOK_AFTER)
+
+    def _needed(self):
+        needed = []
+        here = OC_PLUGIN.startswith(PRINTER)
+        state = self._json(self.updated)
+        if state.get("boot") != _boot_id():
+            state = {}
+        if here:
+            if os.path.exists(PRINTER + "mcu-flash-pending/flash.sh"):
+                return ["power"]
+            if "reboot" in state:
+                return ["reboot"]
+        else:
+            other = self._json(self.of_printer).get("need")
+            needed += {"power": ["power"], "reboot": ["printer"]}.get(other, [])
+        if state.get("klipper", 0) > _process_start() or state.get("config", 0) > self.loaded:
+            return needed + ["klipper"]
+        return needed + (["plugins"] if self.waiting else [])
+
+    def _busy_printing(self):
+        stats = self.printer.lookup_object("print_stats", None)
+        return stats is not None and stats.get_status(self.reactor.monotonic())["state"] in ("printing", "paused")
+
+    def _busy(self):
+        """Printing, or a macro or a calibration that may have a dialog of its own."""
+        now = self.reactor.monotonic()
+        idle = self.printer.lookup_object("idle_timeout", None)
+        return (self.job is not None or self._busy_printing()
+                or idle is not None and idle.get_status(now)["state"] == "Printing")
+
+    def _look_restart(self, eventtime):
+        needed = self._needed()
+        self._warn([RESTARTS[one][0] for one in needed])
+        if self.told is None:
+            self.told = needed          # it was so before this start: the warning is enough
+        self.told = [one for one in self.told if one in needed]
+        new = [one for one in needed if one not in self.told]
+        if new and not self._busy():
+            self.told += new
+            buttons = [RESTARTS[one][1] for one in new if RESTARTS[one][1]]
+            texts = [RESTARTS[one][0] for one in new]
+            if buttons:
+                texts.append("The heaters turn off, and the printer has to home again.")
+            self._show("Restart needed", texts, buttons)
+        return eventtime + LOOK_RESTART
+
+    def _warn(self, texts):
+        """Klipper's warnings are in Fluidd, Mainsail and HappyScreen for as long as they are true."""
+        if texts == [warning["message"] for warning in self.warned]:
+            return
+        config = self.printer.lookup_object("configfile")
+        old, self.warned = self.warned, [{"type": "runtime_warning", "message": text} for text in texts]
+        for name in ("runtime_warnings", "status_warnings"):
+            kept = [warning for warning in getattr(config, name) if not any(warning is one for one in old)]
+            setattr(config, name, kept + self.warned)
+
+    def cmd_restart_updated(self, gcmd):
+        if self._busy_printing():
+            raise gcmd.error("Not while printing: this can be done when the print is over")
+        if gcmd.get("WHAT", "").lower() == "reboot":
+            self._show("Restarting the printer", ["It's back in a few minutes."], [])
+            # Not Moonraker's reboot_machine: that one wants sudo, which the printer doesn't have
+            subprocess.Popen(["sh", "-c", "sleep 3; sync; /sbin/reboot"], stdin=subprocess.DEVNULL,
+                             stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
+        else:
+            self._start(gcmd, "Restarting Klipper", ["restart-services", "klipper"])
 
     # ---- the touchscreen, and the settings of a printer and its SBC
 
@@ -281,8 +392,7 @@ class PluginMenu:
                     "Copy by itself|OC_CONFIG_SYNC AUTO=1"])
 
     def _start(self, gcmd, doing, args, back=("Installed|OC_PLUGINS",), program="oc_plugin.py"):
-        stats = self.printer.lookup_object("print_stats", None)
-        if stats is not None and stats.get_status(self.reactor.monotonic())["state"] in ("printing", "paused"):
+        if self._busy_printing():
             raise gcmd.error("Not while printing: this can be done when the print is over")
         if self.job is not None:
             raise gcmd.error("Not yet: still busy with %s" % (self.doing[0].lower() + self.doing[1:]))
@@ -344,6 +454,7 @@ class PluginMenu:
                 " and ".join(names), "have" if len(names) > 1 else "has",
                 " The heaters turn off, and the printer has to home again." if "klipper" in self.waiting else ""))
             buttons.append("Restart now|OC_PLUGIN_RESTART|primary")
+            self.told = (self.told or []) + ["plugins"]     # this is that dialog
         self._show(doing + (": it didn't work" if code else ": done"), texts, buttons, *self.back)
 
 
