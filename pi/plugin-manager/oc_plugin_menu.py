@@ -1,5 +1,6 @@
 # The OC_PLUGINS and OC_PLUGIN_MARKET dialogs, and installing, updating and removing
-# plugins from them and from the OC_PLUGIN_* macros. A Klipper module that oc-plugin sync
+# plugins from them and from the OC_PLUGIN_* macros. Also switchscreen, switchhost, and
+# OC_CONFIG_SYNC of an SBC, which oc_commands.py does. A Klipper module that oc-plugin sync
 # links and configures; see write_menu in oc_plugin.py.
 #
 # What they list is read from a file each time a dialog opens: as macro variables it
@@ -13,18 +14,23 @@ import json
 import os
 import re
 import subprocess
+import time
 
 CLOSE = "Close|_OC_PLUGINS_CLOSE"
 OC_PLUGIN = os.path.join(os.path.dirname(os.path.realpath(__file__)), "oc-plugin")
 ID_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{1,40}$")
+PRINTER = "/usr/data/opencreator/"      # where this is on the printer
 LOOK_EVERY = 0.5
 MOST_LINES = 8
+SCREENS = (("happy", "HappyScreen"), ("helix", "HelixScreen"), ("grumpy", "GrumpyScreen"))
 
 
 class PluginMenu:
     def __init__(self, config):
         self.path = config.get("path")
         folder = os.path.dirname(self.path)
+        self.link = os.path.join(folder, ".link.json")
+        self.synced = os.path.join(folder, ".config-sync.json")
         self.log = os.path.join(folder, ".job.log")
         self.result = os.path.join(folder, ".job.json")
         self.printer = config.get_printer()
@@ -32,6 +38,7 @@ class PluginMenu:
         self.gcode = self.printer.lookup_object("gcode")
         self.job = None             # the running process
         self.doing = ""
+        self.back = ()              # the button that leads back to where it was started
         self.said = 0               # how much of its log has been shown
         self.waiting = []           # services that have to restart before a change works
         for name, handler in (("_OC_PLUGIN_LIST", self.cmd_list),
@@ -45,6 +52,9 @@ class PluginMenu:
                               ("OC_PLUGIN_ENABLE", self.cmd_enable),
                               ("OC_PLUGIN_DISABLE", self.cmd_disable),
                               ("OC_PLUGIN_RESTART", self.cmd_restart),
+                              ("_OC_SWITCHSCREEN", self.cmd_screen),
+                              ("_OC_SWITCHHOST", self.cmd_host),
+                              ("_OC_CONFIG_SYNC", self.cmd_config_sync),
                               ("_OC_PLUGINS_CLOSE", self.cmd_close)):
             self.gcode.register_command(name, handler)
 
@@ -183,10 +193,97 @@ class PluginMenu:
             raise gcmd.error("No plugin is waiting for a restart")
         self._start(gcmd, "Restarting %s" % " and ".join(self.waiting), ["restart-services"] + self.waiting)
 
-    def _start(self, gcmd, doing, args):
+    # ---- the touchscreen, and the settings of a printer and its SBC
+
+    def cmd_screen(self, gcmd):
+        wanted = gcmd.get("SCREEN", "").strip().lower()
+        names = dict(SCREENS)
+        wanted = wanted[:-6] if wanted.endswith("screen") else wanted
+        if not wanted:
+            return self._show("Touchscreen", ["Which one should the printer show? It stays after a restart."],
+                              ["%s|switchscreen screen=%s|primary" % (name, one) for one, name in SCREENS])
+        if wanted not in names:
+            raise gcmd.error("screen is happy, helix or grumpy")
+        self._start(gcmd, "Switching to %s" % names[wanted], ["switchscreen", wanted], (), "oc_commands.py")
+
+    def cmd_host(self, gcmd):
+        # Klipper runs here, so it can only go to the other one
+        here = "printer" if OC_PLUGIN.startswith(PRINTER) else "sbc"
+        wanted = gcmd.get("HOST", "").strip().lower()
+        if wanted not in ("", "printer", "sbc"):
+            raise gcmd.error("host is printer or sbc")
+        if wanted == here:
+            raise gcmd.error("Klipper is on the %s already" % ("SBC" if here == "sbc" else "printer"))
+        there = "printer" if here == "sbc" else "sbc"
+        if gcmd.get("CONFIRM", "0") != "1":
+            whose = "the printer itself" if there == "printer" else "the SBC"
+            return self._show("Run Klipper on %s?" % whose, [
+                "Klipper runs on %s now. The settings go along, the printer restarts, and the heaters turn off. "
+                "It takes a few minutes." % ("this SBC" if here == "sbc" else "the printer"),
+                "The web page is at the other one's address after that."],
+                ["Move Klipper|switchhost host=%s CONFIRM=1|warning" % there])
+        self._start(gcmd, "Moving Klipper to %s" % ("the printer" if there == "printer" else "the SBC"),
+                    ["switchhost", there], (), "oc_commands.py")
+
+    @staticmethod
+    def _json(path):
+        try:
+            with open(path, encoding="utf-8") as f:
+                got = json.load(f)
+            return got if isinstance(got, dict) else {}
+        except (OSError, ValueError):
+            return {}
+
+    def cmd_config_sync(self, gcmd):
+        to, source = gcmd.get("TO", "").strip().lower(), gcmd.get("FROM", "").strip().lower()
+        auto, sure = gcmd.get("AUTO", "").strip(), gcmd.get("CONFIRM", "0") == "1"
+        back = ("Back|OC_CONFIG_SYNC",)
+        if to not in ("", "printer") or source not in ("", "printer") or auto not in ("", "0", "1") \
+                or len([1 for one in (to, source, auto) if one]) > 1:
+            raise gcmd.error("Use one of TO=PRINTER, FROM=PRINTER, AUTO=1 and AUTO=0")
+        if auto:
+            return self._start(gcmd, "Turning the copying %s" % ("on" if auto == "1" else "off"),
+                               ["config-sync", "auto", "on" if auto == "1" else "off"], back, "oc_commands.py")
+        if not to and not source:
+            return self._show_sync()
+        if not sure:
+            whose, where = ("this SBC", "the printer") if to else ("the printer", "this SBC")
+            return self._show("Copy the settings?",
+                              ["The settings on %s are replaced by the ones of %s: configs, calibrations and tool "
+                               "offsets. The files as they were are kept in .oc-config-sync." % (where, whose)],
+                              ["Copy|OC_CONFIG_SYNC %s=PRINTER CONFIRM=1|warning" % ("TO" if to else "FROM")], *back)
+        self._start(gcmd, "Copying the settings %s the printer" % ("to" if to else "from"),
+                    ["config-sync", "to-printer" if to else "from-printer"], back, "oc_commands.py")
+
+    def _show_sync(self):
+        if not self._json(self.link).get("address"):
+            return self._show("Printer settings", [
+                "Klipper runs on this SBC. Linked with the printer, its settings are kept the same on both, so the "
+                "printer can go back to running Klipper itself.",
+                "They link by themselves over the USB cable, once both are up to date and were restarted."], [])
+        last = self._json(self.synced)
+        auto = last.get("auto") is not False
+        texts = ["A change here is copied to the printer within a few minutes, not during a print." if auto else
+                 "Changes are not copied to the printer by themselves."]
+        if last.get("none"):
+            texts.append("The printer never ran Klipper itself, so there is nothing to keep up.")
+        elif last.get("ask"):
+            texts.append("Nothing was copied yet: the printer has settings of its own in %s. Choose which to keep."
+                         % ", ".join(last["ask"][:4]))
+        elif last.get("when"):
+            texts.append("Last time: %s" % time.strftime("%Y-%m-%d %H:%M", time.localtime(last["when"])))
+            if last.get("left"):
+                texts.append("Not copied, they are about this machine: %s" % ", ".join(last["left"][:4]))
+        self._show("Printer settings", texts,
+                   ["Copy to the printer|OC_CONFIG_SYNC TO=PRINTER|primary",
+                    "Get the printer's|OC_CONFIG_SYNC FROM=PRINTER|primary",
+                    "Stop copying by itself|OC_CONFIG_SYNC AUTO=0" if auto else
+                    "Copy by itself|OC_CONFIG_SYNC AUTO=1"])
+
+    def _start(self, gcmd, doing, args, back=("Installed|OC_PLUGINS",), program="oc_plugin.py"):
         stats = self.printer.lookup_object("print_stats", None)
         if stats is not None and stats.get_status(self.reactor.monotonic())["state"] in ("printing", "paused"):
-            raise gcmd.error("Not while printing: plugins can be changed when the print is done")
+            raise gcmd.error("Not while printing: this can be done when the print is over")
         if self.job is not None:
             raise gcmd.error("Not yet: still busy with %s" % (self.doing[0].lower() + self.doing[1:]))
         try:
@@ -197,13 +294,13 @@ class PluginMenu:
             with open(self.log, "wb") as log:
                 # not in its own folder: a folder there with the plugin's name would be installed instead
                 self.job = subprocess.Popen(["sh", OC_PLUGIN, "--job"] + args, cwd=os.path.dirname(OC_PLUGIN),
+                                            env=dict(os.environ, OC_PROGRAM=program),
                                             stdin=subprocess.DEVNULL, stdout=log, stderr=subprocess.STDOUT,
                                             start_new_session=True)
         except OSError as e:
-            raise gcmd.error("oc-plugin didn't start: %s" % e)
-        self.doing, self.said = doing, 0
-        self._show(doing, ["This can take a few minutes. You can close this, it says when it's done."], [],
-                   "Installed|OC_PLUGINS")
+            raise gcmd.error("It didn't start: %s" % e)
+        self.doing, self.said, self.back = doing, 0, back
+        self._show(doing, ["This can take a few minutes. You can close this, it says when it's done."], [], *back)
         self.reactor.register_timer(self._look, self.reactor.NOW)
 
     def _look(self, eventtime):
@@ -240,14 +337,14 @@ class PluginMenu:
         self.waiting = [name for name in ("moonraker", "klipper") if name in restart or name in self.waiting]
         texts, buttons = lines[-MOST_LINES:], []
         if code:
-            texts = texts or ["oc-plugin stopped (%s)" % code]
+            texts = texts or ["It stopped (%s)" % code]
         elif restart:
             names = [name.capitalize() for name in self.waiting]
             texts.append("To finish, %s %s to restart.%s" % (
                 " and ".join(names), "have" if len(names) > 1 else "has",
                 " The heaters turn off, and the printer has to home again." if "klipper" in self.waiting else ""))
             buttons.append("Restart now|OC_PLUGIN_RESTART|primary")
-        self._show(doing + (": it didn't work" if code else ": done"), texts, buttons, "Installed|OC_PLUGINS")
+        self._show(doing + (": it didn't work" if code else ": done"), texts, buttons, *self.back)
 
 
 def load_config(config):

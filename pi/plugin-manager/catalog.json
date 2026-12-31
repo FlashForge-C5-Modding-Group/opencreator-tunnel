@@ -16,7 +16,12 @@
       "description": "Print failure detection on the printer's own X2600 RISC-V core, with a web page on port 7180.",
       "url": "https://github.com/FlashForge-C5-Modding-Group/c5-ai.git",
       "install_on": "printer",
-      "requires": {"modes": ["soc", "sbc"]},
+      "requires": {
+        "modes": [
+          "soc",
+          "sbc"
+        ]
+      },
       "note": "Install it on the printer, also on tunneled printers, where it finds the SBC's Moonraker by itself."
     },
     {
@@ -26,7 +31,11 @@
       "author": "OpenCreator",
       "description": "Experimental. Klippain Shake&Tune (input shaper, belts, vibrations and axes map graphs) on the printer itself, using a numpy-only stand-in for matplotlib.",
       "url": "https://github.com/FlashForge-C5-Modding-Group/numpy-shaketune.git",
-      "requires": {"modes": ["soc"]},
+      "requires": {
+        "modes": [
+          "soc"
+        ]
+      },
       "note": "Experimental, and needs a lot of system resources: drawing each graph keeps the CPU busy for about a minute and uses up to about 130 MB of memory. Needs git (opkg install git). Graphs are saved in ShakeTune_results next to printer.cfg."
     },
     {
@@ -37,7 +46,12 @@
       "description": "For a bigger eMMC than stock: grows /usr/data to use all of it, when you run it. A stock-size eMMC is left alone.",
       "url": "https://github.com/FlashForge-C5-Modding-Group/emmc-expand.git",
       "install_on": "printer",
-      "requires": {"modes": ["soc", "sbc"]},
+      "requires": {
+        "modes": [
+          "soc",
+          "sbc"
+        ]
+      },
       "note": "Installing it changes nothing. On the printer as root, sh /usr/data/opencreator/plugins/emmc-expand/bin/emmc-expand.sh reports what it would do; add --expand to expand. If it says so, reboot and run --expand again to finish."
     },
     {
@@ -48,7 +62,13 @@
       "description": "See and touch the printer's screen from anywhere, through a link of your own. Off until you set one.",
       "url": "https://github.com/FlashForge-C5-Modding-Group/screen-mirror.git",
       "install_on": "printer",
-      "requires": {"modes": ["soc", "sbc"], "memory_mb": 512},
+      "requires": {
+        "modes": [
+          "soc",
+          "sbc"
+        ],
+        "memory_mb": 512
+      },
       "note": "Needs a small relay of your own first, free on Cloudflare: the README shows how. Whoever has the link can use the printer, heaters included, so treat it like a password. Install it on the printer, also on tunneled ones."
     },
     {
@@ -58,7 +78,11 @@
       "author": "KidCe",
       "description": "OctoEverywhere remote access and cameras.",
       "url": "https://github.com/KidCe/opencreator-octoeverywhere.git",
-      "requires": {"modes": ["soc"]},
+      "requires": {
+        "modes": [
+          "soc"
+        ]
+      },
       "note": "After installing, run sh /usr/data/opencreator/plugins/octoeverywhere/install.sh and follow its README."
     },
     {
@@ -67,7 +91,11 @@
       "official": false,
       "author": "Xmister",
       "description": "Pick which OrcaSlicer filament preset each AFC material uses when Orca syncs filaments. Needs OrcaSlicer 2.5 or later.",
-      "requires": {"modes": ["soc"]},
+      "requires": {
+        "modes": [
+          "soc"
+        ]
+      },
       "url": "https://github.com/Xmister/opencreator-orca-filament-profiles.git",
       "note": "AFC now supports this itself, so this plugin may be of little use. If you still want it: put your material-to-preset mappings in orca-filament-profiles/mapping.cfg next to printer.cfg (see its README) and restart Klipper."
     },
@@ -88,15 +116,6 @@
       "description": "Remote touchscreen access for GrumpyScreen and HelixScreen through a web browser.",
       "url": "https://github.com/pappicio/touchscreen-server-plugin.git",
       "note": "Requires Script Runner. Install Script Runner first. After installation, open the URL displayed in the installation output to access the printer touchscreen remotely. May degrade performance. Support will not be given unless running under tunneled."
-    },
-    {
-      "id": "display-manager",
-      "name": "OpenCreator Display Manager",
-      "official": false,
-      "author": "pappicio",
-      "description": "Switch between HelixScreen and GrumpyScreen using Klipper macros.",
-      "url": "https://github.com/pappicio/display-manager.git",
-      "note": "Requires Script Runner. Install Script Runner first. May impact printer performance. No support will be provided when running in SoC mode, including performance issues or MCU shutdowns."
     },
     {
       "id": "samba-share",
@@ -162,24 +181,6 @@
       "note": "Cleanup runs once per calendar day. Manual plugin restart always forces cleanup, regardless of the daily execution marker. Runtime logs are stored in /tmp."
     },
     {
-      "id": "opencreator-macro-importer",
-      "name": "OpenCreator Macro Importer",
-      "official": false,
-      "author": "pappicio",
-      "description": "Automatically discovers Klipper macros through Moonraker and organizes them into categorized macro groups for Fluidd and Mainsail. Supports automatic macro synchronization, Fluidd-to-Mainsail conversion, VDS dryer macros, and dedicated categories for AFC, Calibrations, Filament, Toolhead, Motors, Timelapse, MIDI, System and more.",
-      "url": "https://github.com/pappicio/opencreator_macro_importer.git",
-      "note": "Monitors Fluidd's macros.json every 10 seconds and automatically synchronizes macro changes. Creates backups before updating macro data. Includes independent monitoring baselines and supports forced synchronization on manual plugin restart."
-    },
-    {
-      "id": "opencreator-mdns",
-      "name": "OpenCreator mDNS",
-      "official": false,
-      "author": "pappicio",
-      "description": "Gives the Creator 5 and the external Raspberry/Radxa used for tunneled mode stable mDNS names (opencreatorsoc.local and opencreatorsbc.local), so they find each other without hard-coded IPs. Installs and supervises Avahi on the Creator, can set up mDNS on the Raspberry over SSH in a single step, and automatically keeps remote_host (api-server) and creator_ip (klipper mode monitor) up to date when an IP changes.",
-      "url": "https://github.com/pappicio/opencreator-mdns.git",
-      "note": "Requires Entware on the Creator 5. The installer always asks whether a Raspberry/Radxa is available and installs on it over SSH (one connection, password never stored). Peer IPs are checked every 60 seconds; config files are rewritten only when the IP actually changes and other keys are preserved. Uninstalling leaves Avahi/D-Bus and the SBC setup in place."
-    },
-    {
       "id": "oc-wled",
       "name": "OpenCreator WLED",
       "official": false,
@@ -205,15 +206,6 @@
       "description": "Independent power management for smart plugs and devices, with printer-event automation, temperature thresholds, safety protections and energy tracking.",
       "url": "https://github.com/pappicio/opencreator_power_manager.git",
       "note": "Supports direct device control and multiple integrations. Each device has independent automation, triggers, ON/OFF actions and safety settings."
-    },
-    {
-      "id": "oc-cfg-sync",
-      "name": "OpenCreator Config Sync",
-      "official": false,
-      "author": "pappicio",
-      "description": "Web compare (port 8791) of the SBC's Klipper config with the latest SoC config from opencreator-fs, by file, section and macro: tunnel-aware rules, line-by-line copy SoC to SBC, editing, warnings and backups.",
-      "url": "https://github.com/pappicio/oc-cfg-sync.git",
-      "note": "Install on the Creator 5 (SoC or tunneled). Open http://<printer>:8791 and press Check diff. Nothing is written to the SBC without confirmation; every write is backed up in config/oc-cfg-sync-backup on the SBC."
     }
   ]
 }

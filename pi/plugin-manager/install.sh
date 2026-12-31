@@ -1,6 +1,6 @@
 #!/bin/sh
-# Set up OpenCreator plugins on the SBC for this checkout: the oc-plugin
-# command, linking the plugins before every Klipper and Moonraker start (the
+# Set up OpenCreator plugins on the SBC for this checkout: the oc-plugin,
+# oc-config-sync, oc-switchscreen and oc-switchhost commands, linking the plugins before every Klipper and Moonraker start (the
 # update manager only pulls them), and oc-plugins.service, which starts their
 # background programs at boot. Safe to rerun; prints one line per change and
 # restarts neither Klipper nor Moonraker. See README.md ("Plugins").
@@ -51,7 +51,7 @@ changed=0
 put() {  # put FILE DEST MODE
     if cmp -s "$1" "$2"; then return; fi
     if [ "$AUTO" = 1 ] && ! sudo -n true 2>/dev/null; then
-        say "plugins aren't set up yet, and that needs your password. Run once: sh $HERE/install.sh"
+        say "something new here needs your password. Run once: sh $HERE/install.sh"
         exit 0
     fi
     sudo mkdir -p "$(dirname "$2")"
@@ -60,17 +60,20 @@ put() {  # put FILE DEST MODE
     say "installed $2"
 }
 
-cat > "$tmp/oc-plugin" <<EOF
+command_file() {  # command_file NAME WHAT_IT_RUNS
+    cat > "$tmp/$1" <<EOF
 #!/bin/sh
 $MARK
-[ "\$(id -un)" = '$(id -un)' ] || { echo "oc-plugin: run it as $(id -un), without sudo" >&2; exit 1; }
+[ "\$(id -un)" = '$(id -un)' ] || { echo "$1: run it as $(id -un), without sudo" >&2; exit 1; }
 export OC_HOST=sbc
 export OC_PLUGINS_DIR='$PLUGINS'
 export OC_KLIPPER_DIR='$KLIPPER'
 export OC_CONFIG_DIR='$CONFIG'
 export OC_MOONRAKER_DIR='$MOONRAKER'
-exec sh '$HERE/oc-plugin' "\$@"
+$2 "\$@"
 EOF
+}
+command_file oc-plugin "exec sh '$HERE/oc-plugin'"
 put "$tmp/oc-plugin" "$BIN" 755
 
 # "-": a plugin problem never keeps Klipper or Moonraker from starting
@@ -100,6 +103,26 @@ put "$tmp/oc-plugins.service" "$UNITS/oc-plugins.service" 644
 
 # The includes and the OC_PLUGINS dialog; both services read them at their next start
 "$BIN" sync || say "some plugins couldn't be linked, see above"
+for name in config-sync switchscreen switchhost; do
+    file=$(dirname "$BIN")/oc-$name
+    if [ -e "$file" ] && ! grep -qxF "$MARK" "$file"; then
+        say "$file is not from this installer, left alone"
+        continue
+    fi
+    command_file "oc-$name" "OC_PROGRAM=oc_commands.py exec sh '$HERE/oc-plugin' $name"
+    put "$tmp/oc-$name" "$file" 755
+done
+# The gadget with the token for linking by themselves; the printer sees it after the next restart of the SBC
+GADGET=${OC_GADGET:-/usr/local/sbin/c5-tunnel-gadget.sh}
+if [ -f "$GADGET" ]; then
+    # setup-gadget.sh wrote an Orange Pi Zero 3W's USB controller into its copy; the script reads it from a file too
+    if grep -q '6a00000\.xhci2-controller' "$GADGET" && ! cmp -s "$HERE/../c5-tunnel-gadget.sh" "$GADGET" &&
+        [ ! -e "${OC_UDC_FILE:-/etc/c5-tunnel-udc}" ]; then
+        echo 6a00000.xhci2-controller > "$tmp/udc"
+        put "$tmp/udc" "${OC_UDC_FILE:-/etc/c5-tunnel-udc}" 644
+    fi
+    put "$HERE/../c5-tunnel-gadget.sh" "$GADGET" 755
+fi
 if [ "$changed" = 1 ]; then
     sudo systemctl daemon-reload
     sudo systemctl enable oc-plugins.service

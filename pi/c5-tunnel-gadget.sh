@@ -36,6 +36,9 @@
 # Idempotent; "stop" unbinds the gadget from its UDC.
 set -e
 G=/sys/kernel/config/usb_gadget/c5tunnel
+# What the printer and this SBC prove to each other to link by themselves (oc_link.py): in the
+# serial number, so only the printer on this cable has it, and for Klipper's user here. New at every boot.
+PAIR_FILE=/run/c5-tunnel-pair
 PORTS_FILE=/etc/c5-tunnel-ports
 UDC_FILE=/etc/c5-tunnel-udc
 if [ -n "$C5_TUNNEL_UDC" ]; then
@@ -68,6 +71,17 @@ if [ -n "$(cat $G/UDC 2>/dev/null)" ]; then
     exit 0
 fi
 
+make_token() {
+    token=$(head -c 16 /dev/urandom | od -An -tx1 | tr -d ' \n')
+    [ "${#token}" -eq 32 ] || return 1
+    rm -f "$PAIR_FILE"
+    (umask 077; echo "$token" > "$PAIR_FILE") || return 1
+    user=$(systemctl show -p User --value klipper.service 2>/dev/null || true)
+    [ -z "$user" ] || chown "$user" "$PAIR_FILE"
+}
+token=
+make_token || token=
+
 bind_ports() {  # bind_ports PORTS
     last=$(($1 - 1))
     mkdir -p $G
@@ -77,7 +91,8 @@ bind_ports() {  # bind_ports PORTS
     echo 0x0100 > bcdDevice
     echo 0x0200 > bcdUSB
     mkdir -p strings/0x409
-    echo c5tunnel > strings/0x409/serialnumber
+    echo "c5tunnel${token:+-$token}" > strings/0x409/serialnumber
+    chmod 600 strings/0x409/serialnumber 2>/dev/null || true
     echo c5-tunnel > strings/0x409/manufacturer
     echo "Creator 5 MCU tunnel" > strings/0x409/product
     mkdir -p configs/c.1/strings/0x409

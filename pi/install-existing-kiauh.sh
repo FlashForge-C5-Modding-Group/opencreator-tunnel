@@ -270,6 +270,7 @@ if [ "$RESTART" -eq 1 ]; then
     sudo systemctl restart moonraker.service
     if [ -n "$(ls /sys/class/udc 2>/dev/null)" ]; then
         sudo systemctl restart klipper.service
+        python3 "$PI/fluidd/fluidd_macros.py" http://127.0.0.1:7125/server/database/item "$PI/fluidd/macros.json" || true
     else
         say "USB peripheral controller not active yet; reboot before starting Klipper"
     fi

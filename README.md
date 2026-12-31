@@ -253,7 +253,7 @@ First run:
 ## Camera
 
 The bridge runs the printer's stock mjpg-streamer on port 8080. In Mainsail or
-Fluidd add a webcam with service (streaming mode) **UV4L-MJPEG**, stream URL
+Fluidd it's added by itself once the two are linked. By hand, add a webcam with service (streaming mode) **UV4L-MJPEG**, stream URL
 `http://<printer-ip>:8080/?action=stream` and snapshot URL
 `http://<printer-ip>:8080/?action=snapshot`. UV4L-MJPEG shows the stream as
 it comes; the adaptive mode fetches a snapshot per frame instead. Its output
@@ -315,8 +315,8 @@ by default) only for the active menu item and selections. Fluidd loads it from
 and the updater adds it to existing ones. `install.sh` also sets Fluidd's
 accent color to `#FF6A2B` unless you already chose a color other than the
 default. It also gives Fluidd the OpenCreator macro layout from
-`pi/fluidd/macros.json` (On / Off, Calibrations, Toolhead and Misc) if Fluidd
-has no macro layout yet.
+`pi/fluidd/macros.json` (On / Off, Calibrations, Toolhead, Misc and Plugins) if Fluidd
+has no macro layout yet, and Mainsail the same groups. The updater adds new macros to them later.
 
 - The theme is for dark mode (Settings → Theme → Dark). Light mode only gets
   the logo.
@@ -353,9 +353,14 @@ place (path, origin, branch, duplicate options; backup
 `FlashForge-C5-Modding-Group/opencreator-tunnel`. Overrides: `OC_REPO_DIR`,
 `OC_DATA` (default `~/printer_data`), `TUNNEL_REPO`, `TUNNEL_BRANCH`.
 
-This only updates the SBC. The printer's own OpenCreator files are updated by
-running `oc-tunneled` over SSH on the printer (see opencreator-fs's
-`config-docs/UPDATER.md`).
+Once the printer and the SBC are linked, the printer updates its own OpenCreator
+files right after. By hand, run `oc-tunneled` over SSH on the printer (see
+opencreator-fs's `config-docs/UPDATER.md`).
+
+They link by themselves: `c5-tunnel-gadget.sh` puts a random token into the USB
+serial number at every boot and into `/run/c5-tunnel-pair` for Klipper's user.
+The printer reads it, finds the SBC on the network and the two agree on a key
+(`pi/plugin-manager/oc_link.py`, `pair`).
 
 ## Plugins
 

@@ -11,7 +11,8 @@ import sys
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
 import opencreator_updater  # noqa: E402
 
-SETUP = pathlib.Path(__file__).resolve().parents[1] / "plugin-manager" / "install.sh"
+PI = pathlib.Path(__file__).resolve().parents[1]
+SETUP = PI / "plugin-manager" / "install.sh"
 
 
 def setup_plugins():
@@ -29,8 +30,21 @@ def setup_plugins():
         print("opencreator updater: plugins not set up: %s" % e, file=sys.stderr)
 
 
+def sort_macros():
+    """OpenCreator's macros in categories in Fluidd and Mainsail, also the ones an update adds."""
+    try:
+        subprocess.run([sys.executable, str(PI / "fluidd" / "fluidd_macros.py"),
+                        "http://127.0.0.1:7125/server/database/item", str(PI / "fluidd" / "macros.json")],
+                       stdin=subprocess.DEVNULL, timeout=300)
+    except (OSError, subprocess.TimeoutExpired) as e:
+        print("opencreator updater: macros not sorted: %s" % e, file=sys.stderr)
+
+
 if __name__ == "__main__":
     # with arguments it's a test run or a forced config, not the update itself
     if not sys.argv[1:]:
         setup_plugins()
-    sys.exit(opencreator_updater.main(["pi"] + sys.argv[1:]))
+    code = opencreator_updater.main(["pi"] + sys.argv[1:])
+    if not sys.argv[1:]:
+        sort_macros()
+    sys.exit(code)

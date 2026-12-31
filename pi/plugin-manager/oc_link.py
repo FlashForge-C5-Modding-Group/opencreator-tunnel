@@ -2,8 +2,10 @@
 # oc-plugin and the plugins on either one can use the other. Documented on the OpenCreator
 # docs site, "Linking the SBC and the printer".
 #
-# Nothing listens until the two are linked with `oc-plugin link`. Requests and replies are
-# signed with the key typed in then, which itself never crosses the network. A request signs a
+# They link by themselves: the USB cable between them has a token in its serial number, new at every
+# boot of the SBC, and whoever can prove to know it agrees on a key over the network (pair). Or by
+# hand, with the key `oc-plugin link` shows. Until then every request is refused. Requests and
+# replies are signed with the key, which itself never crosses the network. A request signs a
 # one-time challenge from the machine it goes to, not a timestamp: the printer has no clock
 # battery. Signed is not encrypted: others on the network could read what is sent.
 #
@@ -25,6 +27,9 @@ import time
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from socketserver import ThreadingMixIn
 
+import oc_config
+import oc_pair
+
 PORT = 7135
 HELLO_EVERY = 60            # how often each side tells the other where it is
 CHALLENGE_LIFE = 30.
@@ -35,7 +40,20 @@ BEEP_PORT = 8411            # the tunnel bridge's buzzer (c5_socat.py), on the p
 # takes ids from the plugin catalog.
 REMOTE = ("list", "search", "status", "logs", "install", "update", "remove", "enable", "disable",
           "start", "stop", "restart")
+SCREENS = ("happy", "helix", "grumpy")
+SWITCHSCREEN = "/usr/data/opencreator/startup/commands/oc-switchscreen"
 ADDRESS_RE = re.compile(r"^[A-Za-z0-9.-]+$")
+# The SBC's gadget script (pi/c5-tunnel-gadget.sh) leaves the token here, and "c5tunnel-<token>" on the cable
+TOKEN_FILE = "/run/c5-tunnel-pair"
+TOKEN_RE = re.compile(r"^[0-9a-f]{32}$")
+SEARCH_MOST = 30            # minutes between two looks for the SBC on the network
+# RFC 3526, group 14: 2048 bits
+PRIME = int("FFFFFFFFFFFFFFFFC90FDAA22168C234C4C6628B80DC1CD129024E088A67CC74020BBEA63B139B22514A08798E3404DD"
+            "EF9519B3CD3A431B302B0A6DF25F14374FE1356D6D51C245E485B576625E7EC6F44C42E9A637ED6B0BFF5CB6F406B7ED"
+            "EE386BFB5A899FA5AE9F24117C4B1FE649286651ECE45B3DC2007CB8A163BF0598DA48361C55D39A69163FA8FD24CF5F"
+            "83655D23DCA3AD961C62F356208552BB9ED529077096966D670C354E4ABC9804F1746C08CA18217C32905E462E36CE3B"
+            "E39E772C180E86039B2783A2EC07A28FB5C55DF06F4C52C9DE2BCBF6955817183995497CEA956AE515D2261898FA0510"
+            "15728E5A8AACAA68FFFFFFFFFFFFFFFF", 16)
 LOCAL_HOSTS = ("127.0.0.1:%d", "localhost:%d")
 
 
@@ -57,6 +75,15 @@ def load(p):
     except (OSError, ValueError):
         return None
     return link if isinstance(link, dict) and link.get("key") else None
+
+
+def turned_off(p):
+    """oc-plugin link --remove: they don't link by themselves again."""
+    try:
+        with open(path(p)) as f:
+            return bool(json.load(f).get("off"))
+    except (OSError, ValueError, AttributeError):
+        return False
 
 
 def save(p, link):
@@ -147,6 +174,63 @@ def call_json(link, me, method, target, body=None, timeout=20):
     return answer
 
 
+# ---- linking over the USB cable ----------------------------------------------------
+
+def token(p):
+    """What only the two ends of the cable know, or None."""
+    if p.host == "sbc":
+        try:
+            with open(os.environ.get("OC_TOKEN_FILE", TOKEN_FILE)) as f:
+                found = f.read().strip()
+        except OSError:
+            return None
+    else:
+        found = (oc_pair.gadget() or "").partition("-")[2]
+    return found if TOKEN_RE.match(found) else None
+
+
+def _secret():
+    mine = secrets.randbits(256) | 1 << 255
+    return mine, "%x" % pow(2, mine, PRIME)
+
+
+def _agree(mine, public):
+    """The key both ends get to, from what the other one sent."""
+    if not isinstance(public, str) or not re.match(r"^[0-9a-f]{1,512}$", public):
+        raise LinkError("that is no answer to linking")
+    other_public = int(public, 16)
+    if not 1 < other_public < PRIME - 1:
+        raise LinkError("that is no answer to linking")
+    return hashlib.sha256(b"oc-link" + pow(other_public, mine, PRIME).to_bytes(256, "big")).hexdigest()[:32]
+
+
+def pair(shared, address, my_port, port=None):
+    """On the printer: agree on a key with the SBC at address. The link, or a LinkError."""
+    conn = http.client.HTTPConnection(address, port or PORT, timeout=5)
+    try:
+        conn.request("GET", "/link/challenge")
+        r = conn.getresponse()
+        challenge = r.read(200).decode("ascii", "replace")
+        if r.status != 200:
+            raise LinkError("%s answered %d" % (address, r.status))
+        mine, public = _secret()
+        conn.sock.settimeout(20)
+        conn.request("POST", "/link/pair", json.dumps({
+            "challenge": challenge, "public": public, "port": my_port,
+            "proof": sign(shared, "pair", challenge, public, my_port)}), {"Content-Type": "application/json"})
+        r = conn.getresponse()
+        answer = json.loads(r.read(4096).decode())
+        if r.status != 200:
+            raise LinkError(answer.get("error", "error %d" % r.status))
+        if not hmac.compare_digest(sign(shared, "paired", challenge, answer["public"], public), answer["proof"]):
+            raise LinkError("%s isn't at the other end of the cable" % address)
+        return {"key": _agree(mine, answer["public"]), "address": address, "port": port or PORT}
+    except (OSError, http.client.HTTPException, ValueError, KeyError, TypeError, AttributeError) as e:
+        raise LinkError("couldn't link with %s: %s" % (address, e or type(e).__name__))
+    finally:
+        conn.close()
+
+
 # ---- the server ------------------------------------------------------------------
 
 def _memory():
@@ -169,9 +253,13 @@ def machine(p, oc):
             uptime = int(float(f.read().split()[0]))
     except (OSError, ValueError):
         uptime = None
-    return {"host": p.host, "name": socket.gethostname(), "model": oc.printer_model(p), "uptime": uptime,
-            "memory_mb": memory.get("MemTotal"), "memory_free_mb": memory.get("MemAvailable"),
-            "disk_free_mb": shutil.disk_usage(p.plugins).free // (1024 * 1024), "moonraker": p.url}
+    out = {"host": p.host, "name": socket.gethostname(), "model": oc.printer_model(p), "uptime": uptime,
+           "memory_mb": memory.get("MemTotal"), "memory_free_mb": memory.get("MemAvailable"),
+           "disk_free_mb": shutil.disk_usage(p.plugins).free // (1024 * 1024), "moonraker": p.url}
+    if p.host == "printer":
+        # leaving: it restarts any moment, to run Klipper itself
+        out.update(leaving=oc_pair.leaving(p), settings_newer=oc_pair.settings_newer(p))
+    return out
 
 
 def plugins(p, oc):
@@ -205,6 +293,13 @@ def beep(data):
     return (200, {"ok": True}, kind) if answer == "OK" else (502, {"error": answer or "no answer"}, kind)
 
 
+def switch_screen(name):
+    """The printer's oc-switchscreen: (exit code, output)."""
+    r = subprocess.run(["sh", os.environ.get("OC_SWITCHSCREEN") or SWITCHSCREEN, name], stdin=subprocess.DEVNULL,
+                       stdout=subprocess.PIPE, stderr=subprocess.STDOUT, universal_newlines=True, timeout=RUN_TIMEOUT)
+    return r.returncode, r.stdout
+
+
 def check_remote(argv, oc):
     """Why the other machine can't run this here, or None."""
     if not isinstance(argv, list) or not argv or not all(isinstance(a, str) for a in argv):
@@ -231,6 +326,8 @@ class Server(ThreadingMixIn, HTTPServer):
         self.p, self.oc = p, oc
         self.challenges = Challenges()
         self.saving, self.running = threading.Lock(), threading.Lock()
+        self.update = oc_pair.PrinterUpdate(p, self.running)
+        self.search_at, self.search_wait = 0., 1
         HTTPServer.__init__(self, address, Handler)
 
     def link(self):
@@ -247,19 +344,39 @@ class Server(ThreadingMixIn, HTTPServer):
         url = "http://%s:%d" % (address, self.oc.MOONRAKER_PORT)
         if self.p.tunneled and self.oc._first_line(self.p.url_file) != url and self.oc.is_tunnel_moonraker(url):
             self.oc.save_url(self.p, url)
+        if self.p.tunneled:
+            oc_pair.point_screens(self.p, address)
 
     def hello(self):
         return call_json(self.link(), self.p.host, "POST", "/link/hello", {"port": self.server_port})
 
+    def follower(self):
+        """Copies the SBC's settings to the printer; the printer has no part in it but to take them."""
+        def say(text):
+            self.oc.say(self.p, text)
+        return oc_config.Follower(self.p, lambda given: call_json(
+            self.link(), self.p.host, "POST", "/link/config", {"given": given}, timeout=60),
+            lambda: self.oc.tunnel_seen(self.p), lambda: self.oc.print_state(self.p) in ("printing", "paused", None), say)
+
     def keep_in_touch(self, every=HELLO_EVERY):
-        """Tells the other side where this one is, and stops for a restart once the files are updated."""
-        files = [os.path.abspath(__file__), os.path.abspath(self.oc.__file__)]
+        """Tells the other side where this one is, does what follows from its answer, and stops for a
+        restart once the files are updated."""
+        files = [os.path.abspath(m.__file__) for m in (sys.modules[__name__], self.oc, oc_config, oc_pair)]
+        commit = oc_pair.own_commit() if self.p.host == "sbc" else None     # an update restarts this
+        follower = self.follower() if self.p.host == "sbc" else None
         stamp = [os.stat(f).st_mtime for f in files]
         while True:
+            there = None
             try:
-                self.hello()
+                there = self.hello()
             except LinkError:
-                pass
+                if self.p.tunneled:
+                    self.look_for_sbc()
+            except Exception as e:
+                print("%s: %s" % (type(e).__name__, e))
+            if there and follower:
+                self.tend(there, follower, commit)
+            sys.stdout.flush()
             time.sleep(every)
             try:
                 changed = [os.stat(f).st_mtime for f in files] != stamp
@@ -269,6 +386,116 @@ class Server(ThreadingMixIn, HTTPServer):
                 print("updated, restarting")
                 self.shutdown()
                 return
+
+    def tend(self, there, follower, commit):
+        """On the SBC, with the printer's answer: what keeps the two one machine."""
+        if there.get("leaving"):
+            return
+
+        def ask(method, target, body=None):
+            return call_json(self.link(), self.p.host, method, target, body, timeout=60)
+        ready = False
+        for what, do in (("Klipper", lambda: oc_pair.come_back(self.p, self.oc, ask, there)),
+                         ("settings", follower.look),
+                         ("camera", lambda: oc_pair.add_camera(self.p, self.oc, self.link()["address"])),
+                         ("update", lambda: oc_pair.update_printer(self.p, self.oc, ask, commit))):
+            if what == "settings" and not ready:
+                continue                # the printer's are newer
+            try:
+                done = do()
+                ready = done if what == "Klipper" else ready
+            except LinkError:
+                pass                    # it left, or its OpenCreator doesn't know this yet
+            except Exception as e:      # a config it can't read must not end the link
+                print("%s: %s: %s" % (what, type(e).__name__, e))
+
+    def look_for_sbc(self):
+        """On the printer, without a link that works: the SBC at the other end of the cable."""
+        shared = token(self.p)
+        if not shared or turned_off(self.p) or time.monotonic() < self.search_at:
+            return False
+        first = re.match(r"https?://([^/:]+)", self.oc._first_line(self.p.url_file))
+        seen = set()
+        for found in (lambda: [first.group(1)] if first else [],
+                      lambda: [re.match(r"https?://([^/:]+)", url).group(1) for url, _ in self.oc.find_tunnels()]):
+            for address in found():
+                if address in seen:
+                    continue
+                seen.add(address)
+                try:
+                    link = pair(shared, address, self.server_port)
+                except LinkError as e:
+                    print(e)
+                    continue
+                with self.saving:
+                    save(self.p, link)
+                print("linked with the SBC at %s" % address)
+                self.search_wait = 1
+                self.met(address, link["port"])
+                return True
+        self.search_at = time.monotonic() + self.search_wait * 60 - 5
+        self.search_wait = min(self.search_wait * 2, SEARCH_MOST)
+        return False
+
+    def paired(self, data, address):
+        """On the SBC: the printer at the other end of the cable wants to link. (status, answer)"""
+        refused = 403, {"error": "that is not the printer on this SBC's USB cable"}
+        shared = token(self.p) if self.p.host == "sbc" and not turned_off(self.p) else None
+        try:
+            asked = json.loads(data.decode())
+            challenge, public, port = asked["challenge"], asked["public"], asked["port"]
+            proof = asked["proof"]
+        except (ValueError, KeyError, TypeError):
+            return 400, {"error": "not a request to link"}
+        fresh = isinstance(challenge, str) and self.challenges.take(challenge)
+        if not shared or not fresh or not isinstance(proof, str) or not isinstance(port, int) \
+                or not hmac.compare_digest(sign(shared, "pair", challenge, public, port).encode(), proof.encode()):
+            return refused
+        mine, answer = _secret()
+        try:
+            key = _agree(mine, public)
+        except LinkError:
+            return refused
+        with self.saving:
+            save(self.p, {"key": key, "address": address, "port": port})
+        print("linked with the printer at %s" % address)
+        sys.stdout.flush()
+        return 200, {"public": answer, "proof": sign(shared, "paired", challenge, answer, public)}
+
+    def move(self):
+        """The printer runs Klipper itself after a restart that starts now."""
+        why = oc_pair.why_not_printer()
+        if why:
+            return 409, {"error": why}
+        if not self.running.acquire(False):
+            return 409, {"error": "the printer is busy with an update or another command; try again in a few minutes"}
+        try:
+            oc_pair.move(self.p, "printer")
+        except OSError as e:
+            self.running.release()
+            return 500, {"error": "the printer couldn't change over: %s" % e}
+        return 200, {"ok": True}                # still busy: until the restart nothing else begins
+
+    def take_away(self):
+        """On the SBC: the printer is about to run Klipper itself."""
+        if self.oc.print_state(self.p) in ("printing", "paused"):
+            return 409, {"error": "a print is running"}
+        oc_pair.away(self.p, True)
+        threading.Timer(1, oc_pair.service, (self.p, self.oc, "stop")).start()
+        return 200, {"ok": True}
+
+    def screen(self, name):
+        if name not in SCREENS + ("status",):
+            return 400, {"error": "screen is %s or status" % ", ".join(SCREENS)}
+        if not self.running.acquire(False):
+            return 409, {"error": "another command from the other machine is still running there"}
+        try:
+            code, output = switch_screen(name)
+            return 200, {"code": code, "output": output}
+        except subprocess.TimeoutExpired:
+            return 200, {"code": 1, "output": "error: it took too long and was stopped\n"}
+        finally:
+            self.running.release()
 
     def run(self, argv):
         """(status, answer) of an oc-plugin command, one at a time."""
@@ -326,6 +553,12 @@ class Handler(BaseHTTPRequestHandler):
     def handle_any(self):
         if self.command == "GET" and self.path == "/link/challenge":
             return self.reply(200, self.server.challenges.new().encode(), "text/plain")
+        if self.command == "POST" and self.path == "/link/pair":
+            data = self.body()
+            if data is None or len(data) > 4096:
+                self.close_connection = True
+                return self.reply(413, {"error": "too big"})
+            return self.reply(*self.server.paired(data, self.client_address[0]))
         if self.path.startswith("/link/"):
             return self.from_other()
         if self.path.startswith("/peer/"):
@@ -368,6 +601,29 @@ class Handler(BaseHTTPRequestHandler):
             return 200, plugins(server.p, server.oc), kind
         if what == ("POST", "/link/beep") and server.p.tunneled:
             return beep(data)
+        if what == ("GET", "/link/config"):
+            return 200, oc_config.gather(server.p), kind
+        if what == ("POST", "/link/config") and server.p.tunneled:
+            asked = json.loads(data.decode())
+            with server.saving:
+                return 200, oc_config.apply(server.p, asked["given"], asked.get("sure") is True), kind
+        if what == ("POST", "/link/screen") and server.p.host == "printer":
+            status, out = server.screen(json.loads(data.decode()).get("screen"))
+            return status, out, kind
+        if server.p.tunneled and self.path in ("/link/update", "/link/move", "/link/settings-taken"):
+            if what == ("GET", "/link/update"):
+                return 200, server.update.state(), kind
+            if what == ("POST", "/link/update"):
+                return server.update.start(json.loads(data.decode()).get("for")) + (kind,)
+            if what == ("GET", "/link/move"):
+                return 200, {"why": oc_pair.why_not_printer()}, kind
+            if what == ("POST", "/link/move"):
+                return server.move() + (kind,)
+            if what == ("POST", "/link/settings-taken"):
+                oc_pair.settings_taken(server.p)
+                return 200, {"ok": True}, kind
+        if what == ("POST", "/link/away") and server.p.host == "sbc":
+            return server.take_away() + (kind,)
         if what == ("POST", "/link/run"):
             status, out = server.run(json.loads(data.decode()).get("argv"))
             return status, out, kind
@@ -410,8 +666,8 @@ class Handler(BaseHTTPRequestHandler):
         if data is None:
             return self.reply(413, {"error": "too big"})
         target = "/link/" + self.path[len("/peer/"):]
-        if not (self.command == "GET" and target in ("/link/status", "/link/plugins")
-                or (self.command, target) == ("POST", "/link/beep")
+        if not (self.command == "GET" and target in ("/link/status", "/link/plugins", "/link/config")
+                or self.command == "POST" and target in ("/link/beep", "/link/screen")
                 or target.startswith("/link/plugin/")):
             return self.reply(404, {"error": "not found"})
         try:
@@ -423,9 +679,6 @@ class Handler(BaseHTTPRequestHandler):
 
 
 def serve(p, oc):
-    if not load(p):
-        print("not linked, nothing to serve")
-        return 0
     server = Server(p, oc)
     print("listening on port %d" % PORT)
     sys.stdout.flush()

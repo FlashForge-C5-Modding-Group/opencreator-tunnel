@@ -17,11 +17,14 @@ import tempfile
 import socket
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
 from concurrent.futures import ThreadPoolExecutor
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import oc_config  # noqa: E402
 import oc_link  # noqa: E402
+import oc_pair  # noqa: E402
 
 MANIFEST = "opencreator-plugin.json"
 SCREEN_MANIFEST = "plugin.json"
@@ -81,7 +84,31 @@ gcode:
 description: Remove an OpenCreator plugin, by its ID; without one, show the installed ones
 gcode:
   _OC_PLUGIN_REMOVE ID="{params.ID|default('')}" CONFIRM={params.CONFIRM|default(0)|int}
+
+[gcode_macro switchscreen]
+description: Switch the touchscreen: screen=happy, helix or grumpy; without one, ask
+gcode:
+  _OC_SWITCHSCREEN SCREEN="{params.SCREEN|default('')}"
 """
+MENU_SBC = """
+[gcode_macro OC_CONFIG_SYNC]
+description: Keep the printer's own settings the same as this SBC's: TO=PRINTER, FROM=PRINTER, AUTO=0 or 1
+gcode:
+  _OC_CONFIG_SYNC TO="{params.TO|default('')}" FROM="{params.FROM|default('')}" AUTO="{params.AUTO|default('')}" CONFIRM={params.CONFIRM|default(0)|int}
+"""
+MENU_HOST = """
+[gcode_macro switchhost]
+description: Move Klipper: host=printer or sbc; without one, ask
+gcode:
+  _OC_SWITCHHOST HOST="{params.HOST|default('')}" CONFIRM={params.CONFIRM|default(0)|int}
+"""
+# Plugins for what OpenCreator does itself since. They still work next to it.
+BUILT_IN = {
+    "opencreator-mdns": "a name like opencreator.local ([zeroconf] in moonraker.conf)",
+    "display-manager": "the switchscreen macro",
+    "opencreator-macro-importer": "sorted macros in Fluidd and Mainsail",
+    "oc-cfg-sync": "the OC_CONFIG_SYNC macro",
+}
 
 
 class PluginError(Exception):
@@ -799,6 +826,8 @@ def plugin_summaries(p):
             lines.append("Installed from a local folder")
         if m.get("homepage") and (not info or m["homepage"] not in info["origin"]):
             lines.append(m["homepage"])
+        if m["id"] in BUILT_IN:
+            lines.append("Not needed any more: OpenCreator has %s built in. You can remove it." % BUILT_IN[m["id"]])
         lines.append("ID: %s" % m["id"])
         actions = (["update"] if info else []) + ["disable" if enabled else "enable", "remove"]
         out.append({"id": m["id"], "label": "%s %s%s%s" % (m["name"], m["version"], "" if ours else " (unofficial)",
@@ -891,7 +920,13 @@ def write_menu(p):
     _write(p.menu, json.dumps({"plugins": plugin_summaries(p), "market": market_summaries(p)}))
     _write(os.path.join(p.klipper_cfg, MENU),
            "# Written by oc-plugin at every sync; edits are replaced. OC_PLUGINS shows the plugins,"
-           " OC_PLUGIN_MARKET the catalog.\n" + (MENU_CONFIG % p.menu if _link_menu(p) else ""))
+           " OC_PLUGIN_MARKET the catalog.\n" + (_menu_config(p) if _link_menu(p) else ""))
+
+
+def _menu_config(p):
+    tunnel = p.host == "sbc" and oc_config.read_status(p).get("tunnel")
+    both = tunnel or p.host == "printer" and oc_link.load(p) and oc_pair.has_bridge()
+    return MENU_CONFIG % p.menu + (MENU_SBC if tunnel else "") + (MENU_HOST if both else "")
 
 
 def sync(p, klipper=True, moonraker=True):
@@ -1135,7 +1170,8 @@ def can_link(p):
 
 
 def start_link(p):
-    if can_link(p) and oc_link.load(p):
+    # a printer looks for the SBC on its cable, and an SBC that has a token on the cable waits for it
+    if can_link(p) and not oc_link.turned_off(p) and (p.tunneled or oc_link.load(p) or oc_link.token(p)):
         start_items(p, LINK, os.path.dirname(os.path.abspath(__file__)))
 
 
@@ -1147,8 +1183,7 @@ def cmd_link(p, a):
         return oc_link.serve(p, sys.modules[__name__])
     if a.remove:
         stop_items(p, LINK["id"])
-        if os.path.exists(oc_link.path(p)):
-            os.unlink(oc_link.path(p))
+        oc_link.save(p, {"off": True})          # nor by themselves; oc-plugin link does it again
         print("Not linked any more. Run oc-plugin link --remove on %s too." % OTHER[p.host])
         return 0
     link = oc_link.load(p)
@@ -1170,13 +1205,22 @@ def cmd_link(p, a):
         start_link(p)
     elif not link:
         if p.host == "sbc":
-            raise PluginError("not linked. Run oc-plugin link on the printer first; it shows what to run here")
+            if not oc_link.token(p):
+                raise PluginError("not linked. After a restart of this SBC they link by themselves over the USB cable. "
+                                  "Or run oc-plugin link on the printer; it shows what to run here")
+            if oc_link.turned_off(p):
+                os.unlink(oc_link.path(p))
+            start_link(p)
+            print("Not linked yet. They link by themselves over the USB cable, within a few minutes of the printer "
+                  "being on and up to date")
+            return 0
         oc_link.save(p, {"key": os.urandom(16).hex()})
         link = oc_link.load(p)
         start_link(p)
     if not link.get("address"):
         key = link["key"]
-        print("Now run this on the SBC, as your normal user:\n\n  oc-plugin link %s\n\nand give it this key:\n\n  %s\n\n"
+        print("With both up to date they link by themselves over the USB cable, within a few minutes. By hand:\n"
+              "run this on the SBC, as your normal user:\n\n  oc-plugin link %s\n\nand give it this key:\n\n  %s\n\n"
               "Whoever has the key can manage the plugins on both machines."
               % ((local_networks() or ["<this printer's address>"])[0],
                  "-".join(key[i:i + 4] for i in range(0, len(key), 4))))
@@ -1218,16 +1262,47 @@ def _api(p, path, method="GET"):
         return json.load(r)
 
 
+def print_state(p):
+    """standby, printing, paused...; None when Klipper doesn't say."""
+    try:
+        return _api(p, "/printer/objects/query?print_stats=state")["result"]["status"]["print_stats"]["state"]
+    except Exception:
+        return None
+
+
+def tunnel_seen(p):
+    """Has Klipper on this SBC ever reached the printer's boards? Only then are its settings a printer's:
+    until the tunnel worked once they are examples, and nothing is copied either way."""
+    if p.host != "sbc":
+        return False
+    if oc_config.read_status(p).get("tunnel"):
+        return True
+    try:
+        if _api(p, "/printer/info")["result"]["state"] != "ready":
+            return False
+    except Exception:
+        return False
+    oc_config.write_status(p, tunnel=True)
+    write_menu(p)                               # OC_CONFIG_SYNC is there from Klipper's next start
+    return True
+
+
+def say(p, text):
+    """In the web page's console."""
+    try:
+        _api(p, "/printer/gcode/script?script=" + urllib.parse.quote('RESPOND PREFIX="OpenCreator:" MSG="%s"' % text),
+             "POST")
+    except Exception:
+        pass
+
+
 def restart(p, services):
     if not services or p.tunneled:
         return
     if p.later is not None:
         p.later |= set(services)
         return
-    try:
-        state = _api(p, "/printer/objects/query?print_stats=state")["result"]["status"]["print_stats"]["state"]
-    except Exception:
-        state = None
+    state = print_state(p)
     if state in ("printing", "paused"):
         print("Printer is %s: restart %s yourself when it's done." % (state, " and ".join(services)))
         return
@@ -1297,6 +1372,8 @@ def cmd_list(p, a):
         print("%-20s %-10s %-9s %s%s%s" % (m["id"], m["version"], "disabled" if m["id"] in disabled else "enabled",
                                            m["name"], "  [%s@%s]" % (info["branch"], info["commit"]) if info else "",
                                            "  (incompatible: %s)" % "; ".join(problems) if problems else ""))
+        if m["id"] in BUILT_IN:
+            print("%-20s not needed any more: OpenCreator has %s built in" % ("", BUILT_IN[m["id"]]))
     return 0
 
 
@@ -1745,12 +1822,17 @@ def start_job(p):
     try:
         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
     except OSError:
-        raise PluginError("another plugin is still being installed or updated")
+        raise PluginError("something else is still being changed")
     for out in (sys.stdout, sys.stderr):
         if hasattr(out, "reconfigure"):
             out.reconfigure(line_buffering=True)
     p.later = set()
     return lock
+
+
+def end_job(p):
+    """Tells the dialog what has to restart."""
+    _write(os.path.join(p.plugins, ".job.json"), json.dumps({"restart": sorted(p.later or ())}))
 
 
 def _write_in_place(path, text):
@@ -1808,6 +1890,7 @@ def main(argv=None):
     r.add_argument("--keep-data", action="store_true", help="keep the plugin's data folder")
     for parser in (i, u, r) + tuple(sub.choices[n] for n in ("enable", "disable")):
         parser.add_argument("--no-restart", action="store_true", help="don't restart Klipper/Moonraker")
+    os.environ.pop("OC_PROGRAM", None)          # says which program the oc-plugin script starts: this one
     argv = list(sys.argv[1:] if argv is None else argv)
     a = ap.parse_args(argv)
     p = Paths()
@@ -1825,7 +1908,7 @@ def main(argv=None):
             return run_there(p, argv[argv.index(a.cmd):])
         code = cmds[a.cmd](p, a)
         if lock:
-            _write(os.path.join(p.plugins, ".job.json"), json.dumps({"restart": sorted(p.later or ())}))
+            end_job(p)
         return code
     except PluginError as e:
         print("error: %s" % e, file=sys.stderr)

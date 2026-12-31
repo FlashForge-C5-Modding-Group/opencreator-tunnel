@@ -26,7 +26,7 @@ class PluginSetupTest(unittest.TestCase):
         self.command = self.tmp / "bin" / "oc-plugin"
         self.units = self.tmp / "units"
         self.env = dict(os.environ, HOME=str(self.home), OC_BIN_DIR=str(self.command.parent),
-                        OC_UNIT_DIR=str(self.units), PATH="%s:%s" % (self.tmp / "fake", os.environ["PATH"]))
+                        OC_UNIT_DIR=str(self.units), OC_GADGET=str(self.tmp / "gadget.sh"), PATH="%s:%s" % (self.tmp / "fake", os.environ["PATH"]))
         for name in ("OC_CONFIG_DIR", "OC_KLIPPER_DIR", "OC_MOONRAKER_DIR", "OC_PLUGINS_DIR", "OC_DATA"):
             self.env.pop(name, None)
 
@@ -51,6 +51,9 @@ class PluginSetupTest(unittest.TestCase):
         listed = subprocess.run([str(self.command), "list"], env=self.env, stdout=subprocess.PIPE,
                                 universal_newlines=True)
         self.assertIn(str(self.home / "opencreator-plugins"), listed.stdout)
+        for name in ("oc-config-sync", "oc-switchscreen", "oc-switchhost printer"):
+            r = subprocess.run([str(self.command.parent / name.split()[0])] + name.split()[1:], env=self.env, stderr=subprocess.PIPE, universal_newlines=True)
+            self.assertIn("not linked with the printer yet", r.stderr)
         log = (self.tmp / "systemctl.log").read_text()
         self.assertIn("enable oc-plugins.service", log)
         self.assertNotIn("restart", log)               # a print may be running
@@ -63,6 +66,16 @@ class PluginSetupTest(unittest.TestCase):
         self.assertIn("Run once: sh ", out)
         self.assertFalse(self.command.exists())
         self.assertNotIn("plugins", (self.config / "printer.cfg").read_text())
+
+    def test_the_gadget_script_is_updated_and_keeps_its_usb_controller(self):
+        gadget, udc = self.tmp / "gadget.sh", self.tmp / "udc"
+        gadget.write_text("UDCS=6a00000.xhci2-controller\n")
+        self.assertEqual(self.setup(OC_UDC_FILE=str(udc))[0], 0)
+        self.assertEqual(udc.read_text(), "6a00000.xhci2-controller\n")
+        self.assertEqual(gadget.read_text(), (REPO / "pi/c5-tunnel-gadget.sh").read_text())
+        udc.write_text("mine\n")
+        self.assertEqual(self.setup(OC_UDC_FILE=str(udc)), (0, ""))
+        self.assertEqual(udc.read_text(), "mine\n")
 
     def test_other_folders_are_remembered(self):
         other = self.home / "other"

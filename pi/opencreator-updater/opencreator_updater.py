@@ -88,7 +88,6 @@ LOOPSCRIPT_PARTS = ("startup", "firmware", "tunneled", "moonraker", "fluidd", "p
                     "mcu-flash")
 NGINX_CONF_D = Path("/usr/data/nginx/conf.d")
 GRUMPYSCREEN_DIR = Path("/usr/data/grumpyscreen")
-HAPPYSCREEN_DIR = Path("/usr/data/happyscreen")
 # The login banner and prompt (startup/scripts/03-login.sh links it at boot)
 PROFILE_LINK = Path("/etc/profile.d/opencreator.sh")
 FIRMWARE_EXE = Path("/usr/prog/PROGRAM/software/firmwareExe")
@@ -902,7 +901,6 @@ class SocUpdater(Updater):
         self.loopscript_applied = self.ocdir / ".loopscript-commit"
         self.nginx = NGINX_CONF_D
         self.grumpyscreen = GRUMPYSCREEN_DIR
-        self.happyscreen = HAPPYSCREEN_DIR
         self.profile_link = PROFILE_LINK
         self.firmware_exe = FIRMWARE_EXE
         self.early_hook = EARLY_HOOK
@@ -982,6 +980,7 @@ class SocUpdater(Updater):
                 for s in (new / "scripts").glob("*.sh"):
                     self._chmod(s, 0o755)
                 self._chmod(new / "commands" / "oc-switchscreen", 0o755)
+                self._chmod(new / "commands" / "oc-switchhost", 0o755)
                 self._chmod(new / "commands" / "oc-update", 0o755)
             elif part == "firmware":
                 self._chmod(new / "firmwareExe", 0o755)
@@ -1006,19 +1005,16 @@ class SocUpdater(Updater):
             if part == "startup":
                 self.repair_moonraker_repo()
                 self.install_login()
-        # A screen reads its translations, and for some the letters they need, from
-        # beside its binary; only where it is installed. It picks them up the next
-        # time it starts.
-        for name, screen in (("grumpyscreen", self.grumpyscreen), ("happyscreen", self.happyscreen)):
-            if not (screen / name).is_file():
-                continue
-            for lang in sorted((src_root / name / "languages").glob("*.*")):
-                dest = screen / "languages" / lang.name
+        # GrumpyScreen reads its translations from beside its binary; only where it is
+        # installed. It picks them up the next time it starts. HappyScreen's are in it.
+        if (self.grumpyscreen / "grumpyscreen").is_file():
+            for lang in sorted((src_root / "grumpyscreen" / "languages").glob("*.*")):
+                dest = self.grumpyscreen / "languages" / lang.name
                 if dest.is_file() and dest.read_bytes() == lang.read_bytes():
                     continue
                 dest.parent.mkdir(parents=True, exist_ok=True)
                 write_atomic(dest, lang.read_bytes(), 0o644)
-                self.log("%s language %s: updated" % (name, lang.name))
+                self.log("grumpyscreen language %s: updated" % lang.name)
         for conf in sorted((src_root / "nginx" / "conf.d").glob("*.conf")):
             dest = self.nginx / conf.name
             if dest.is_file() and dest.read_bytes() == conf.read_bytes():

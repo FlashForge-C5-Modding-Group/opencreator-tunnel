@@ -266,6 +266,12 @@ managed_services: klipper
 #server: http://192.168.1.100:7912
 #sync_rate: 5
 
+# A name for the web page, so http://opencreator.local/ works without the IP
+# address (mDNS). Off by default. Uncomment both lines and restart Moonraker;
+# with two printers on the network, give each its own name.
+#[zeroconf]
+#mdns_hostname: opencreator
+
 [job_queue]
 load_on_startup: False
 automatic_transition: False
@@ -405,12 +411,11 @@ esac
     curl -fs -X POST -H 'Content-Type: application/json' \
         -d '{"namespace":"fluidd","key":"uiSettings.theme.color","value":"#FF6A2B"}' \
         "$api" >/dev/null || true
-# OpenCreator macro categories for Fluidd, unless the user already has a layout.
-curl -fs "$api?namespace=fluidd&key=macros" >/dev/null 2>&1 ||
-    { printf '{"namespace":"fluidd","key":"macros","value":'; cat "$PI/fluidd/macros.json"; printf '}'; } |
-    curl -fs -X POST -H 'Content-Type: application/json' -d @- "$api" >/dev/null || true
 if [ -n "$(ls /sys/class/udc 2>/dev/null)" ]; then
     sudo systemctl restart klipper
+    # Macro categories for Fluidd and Mainsail. Without the gadget there is no Klipper yet to ask
+    # for its macros: the updater sorts them later.
+    python3 "$PI/fluidd/fluidd_macros.py" "$api" "$PI/fluidd/macros.json" || true
     echo "Done. Fluidd: http://$(hostname -I | cut -d' ' -f1)/"
 else
     echo "Done. Reboot to enable the USB gadget; Klipper starts after it."
