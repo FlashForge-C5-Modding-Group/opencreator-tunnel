@@ -1134,6 +1134,18 @@ def start_items(p, m, root, only=None):
         print("Started %s %s" % (m["id"], item["name"]))
 
 
+def _outlive(p, pid, name, group):
+    """When the item that is about to be stopped is what started this command, a plugin that updates
+    itself: leave its process group, and its output, which nobody reads any more, for the item's log."""
+    if os.getpgrp() != group:
+        return
+    sys.stdout.flush()
+    os.setsid()
+    with open(log_path(p, pid, name), "ab") as log:
+        for fd in (1, 2):
+            os.dup2(log.fileno(), fd)
+
+
 def stop_items(p, pid, only=None):
     if not os.path.isdir(p.run):
         return
@@ -1145,6 +1157,7 @@ def stop_items(p, pid, only=None):
             continue
         proc = item_pid(p, pid, name)
         if proc:
+            _outlive(p, pid, name, proc)
             for sig, wait in ((signal.SIGTERM, 5.0), (signal.SIGKILL, 2.0)):
                 try:
                     os.killpg(proc, sig)
