@@ -73,16 +73,17 @@ def log(port, message):
             pass
 
 
-# Kernel 2.0.8 (firmware 2.0.0) has no usb-serial at all. These modules,
-# built for it from Ingenic's X2600 kernel source (see modules/README.md),
-# put usb-serial back; kernels that have it built in never load them.
-MODULES_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "modules")
+# Kernel 2.0.8 (firmware 2.0.0) has no usb-serial at all. OpenCreator's own
+# modules put it back: its startup/scripts/07-usb.sh loads them before this
+# starts, and this does where that didn't. They come with opencreator-fs, so
+# they are updated with it; kernels that have it built in never load them.
+MODULES_DIR = "/usr/data/opencreator/startup/usb-modules"
 USB_SERIAL_MODULES = ("usbserial.ko", "usb-serial-simple.ko")   # load order
 USB_SERIAL_DRIVERS_DIR = "/sys/bus/usb-serial/drivers"
 
 
 def load_usb_serial(drivers_dir=USB_SERIAL_DRIVERS_DIR, modules_dir=MODULES_DIR):
-    """Make sure a DRIVERS entry exists, inserting the bundled modules if the
+    """Make sure a DRIVERS entry exists, inserting OpenCreator's modules if the
     kernel lacks them. Returns None when usb-serial is usable, otherwise why
     it isn't."""
     if any(os.path.isdir(os.path.join(drivers_dir, d)) for d in DRIVERS):

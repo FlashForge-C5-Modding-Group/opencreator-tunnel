@@ -21,9 +21,11 @@ the gadget's id (`1d6b:0104`) to a built-in `usb-serial-simple` driver
 
 Kernel 2.0.8 (firmware 2.0.0) has no usb-serial drivers at all: the
 usb-serial core, `usb-serial-simple`, `ch341` and `cdc_acm` were all left out
-of FlashForge's build. There the supervisor first loads the bundled
-`modules/usbserial.ko` and `modules/usb-serial-simple.ko` (see
-[modules/README.md](modules/README.md)) and then binds as above.
+of FlashForge's build. There OpenCreator's `07-usb.sh` loads `usbserial.ko` and
+`usb-serial-simple.ko` from `/usr/data/opencreator/startup/usb-modules` at
+startup, the supervisor loads them if it didn't, and then it binds as above.
+They come with opencreator-fs and are updated with it (see its
+`config-docs/CREATOR5_USB_ETHERNET.md`).
 
 If usb-serial still isn't usable (modules missing or rejected, or no driver
 takes the gadget id), the supervisor logs
@@ -47,41 +49,12 @@ A USB disconnect (the SBC rebooting) closes the ptys; the link comes back,
 with new ptys, when the gadget reappears. `C5_TUNNEL_USBFS=1` forces usbfs on
 a kernel that does have the drivers, for testing.
 
-## Installing by hand
-
-Only for a printer without OpenCreator; the installer does this for you. Do this only while idle, with no print active. Copy this folder to
-`/usr/prog/c5-tunnel-socat` on the printer, then run:
-
-```sh
-sh /usr/prog/c5-tunnel-socat/install.sh
-reboot
-```
-
-The installer checks for socat, a compiler, and Python syntax before it
-replaces `/usr/prog/PROGRAM/software/firmwareExe`. It saves that exact
-previous launcher as `firmwareExe.previous`. The new launcher retains the
-existing coprocessor and Wi-Fi initialization. Logs go to
-`/usr/data/logs/c5-socat.log`.
-
-The installer uses the printer Python library path for its syntax check. A
-custom launcher must not put a foreground touchscreen or other long-running
-program before the supervisor loop. If it starts GrumpyScreen there, run it
-in the background so the MCU relays can start. Keep a copy of the customized
-launcher before changing it.
-
-To roll back to the exact previous launcher:
-
-```sh
-sh /usr/prog/c5-tunnel-socat/uninstall.sh
-reboot
-```
-
 ## Validation before printing
 
 1. Confirm four `socat started` lines in the log and all four MCUs `Ready`
    in Klipper.
 2. While idle, issue `FIRMWARE_RESTART`. Verify the levelboard and other
-   boards reconnect. If any fail, roll back before printing.
+   boards reconnect. Don't print if any fail.
 
 An installed relay can be running while the Pi still reports MCU timeouts.
 The gadget serial ports need local-carrier mode (`clocal`) and disabled
@@ -95,7 +68,6 @@ Host-side tests (Linux, no printer required):
 ```sh
 cd printer-socat
 python3 -m unittest -v test_socat
-sh -n install.sh uninstall.sh firmwareExe
 ```
 
 The tests compile the C observer in a temporary directory. If socat is
