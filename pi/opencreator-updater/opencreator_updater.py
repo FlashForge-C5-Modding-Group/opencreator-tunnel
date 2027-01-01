@@ -332,8 +332,19 @@ def boot_id() -> str:
         return ""
 
 
-# What takes a restart before it is used, by the folder it is in: the rest is read when it runs
-RESTART_FOR = {"mcu-flash": None, "fluidd": None, "plugin-manager": "klipper"}      # any other: "reboot"
+def needs_reboot(part, files, tunneled) -> bool:
+    """Whether these changed files of a LoopScript part only work after the printer restarted:
+    what ran at its start and stays in use. The rest is read when it is used, or is only for the
+    next start anyway."""
+    if part == "tunneled":
+        return tunneled and "tunneled.sh" in files
+    return part == "startup" and any(
+        f == "startup.sh" or f.startswith(("scripts/", "usb-modules/", "2d-engine/")) and f not in RUN_LIVE
+        for f in files)
+
+
+# Scripts of the start that an update runs, links or hands over to by itself
+RUN_LIVE = ("scripts/00-installer-version.sh", "scripts/03-login.sh", "scripts/99-opencreator-updater.sh")
 
 
 def _tuples(value):
@@ -360,7 +371,7 @@ class Updater:
         self._history = None      # (repo path, complete?) once looked up this run
         self._work = None
         self.restart_dir = None     # where oc_plugin_menu.py looks for what needs a restart
-        self._needs = set()         # "config", "klipper" (its code) or "reboot" (the printer)
+        self._needs = set()         # "klipper" or "reboot" (the printer)
         self._restarted_for = None  # a conflicted commit is re-merged every minute
         self._conflicted = None     # (head, config state) of the last conflicted merge
         self._transient = False
@@ -757,21 +768,17 @@ class Updater:
             write_atomic(self.applied, (head + "\n").encode())
 
     def note_restart(self):
-        """Leave what has to restart for this update, and when that was, for the warnings and the
-        dialog of oc_plugin_menu.py. In seconds since boot: a printer's clock can jump."""
-        if not self._needs or self.restart_dir is None:
+        """Leave a note when the printer has to restart for this update, for the warning and the
+        dialog of oc_plugin_menu.py. For Klipper a line in the console is enough."""
+        if "reboot" not in self._needs or self.restart_dir is None:
+            if "klipper" in self._needs:
+                self.respond("OpenCreator was updated. Restart Klipper to load it.")
+            self._needs.clear()
             return
         path = Path(self.restart_dir) / ".restart.json"
         try:
-            state = json.loads(path.read_text())
-        except (OSError, ValueError):
-            state = {}
-        if state.get("boot") != boot_id():
-            state = {"boot": boot_id()}
-        state.update({need: round(uptime(), 2) for need in self._needs})
-        try:
             path.parent.mkdir(exist_ok=True)
-            write_atomic(path, json.dumps(state).encode(), 0o644)
+            write_atomic(path, json.dumps({"boot": boot_id(), "reboot": round(uptime(), 2)}).encode(), 0o644)
             self._needs.clear()
         except OSError as e:
             self.log("can't note the restart this needs: %s" % e)
@@ -890,13 +897,15 @@ def overlay_dir(src: Path, dest: Path, manifest: Path):
     Path(str(manifest) + ".new").write_text("".join(l + "\n" for l in lines))
 
 
-def part_current(src: Path, dest: Path) -> bool:
+def changed_files(src: Path, dest: Path) -> list:
+    """The files of src that dest hasn't got like that."""
+    changed = []
     for f in src.rglob("*"):
         if f.is_file():
-            d = dest / f.relative_to(src)
-            if not d.is_file() or d.read_bytes() != f.read_bytes():
-                return False
-    return True
+            rel = f.relative_to(src)
+            if not (dest / rel).is_file() or (dest / rel).read_bytes() != f.read_bytes():
+                changed.append(rel.as_posix())
+    return changed
 
 
 def detect_machine():
@@ -988,8 +997,10 @@ class SocUpdater(Updater):
         (self.ocdir / ".installed").mkdir(parents=True, exist_ok=True)
         for part in LOOPSCRIPT_PARTS:
             src, dest = src_root / "opencreator" / part, self.ocdir / part
-            if not src.is_dir() or part_current(src, dest):
+            files = changed_files(src, dest)
+            if not files:
                 continue
+            tunneled = (dest / "tunneled.sh").is_file() and os.access(str(dest / "tunneled.sh"), os.X_OK)
             new, old = Path(str(dest) + ".new"), Path(str(dest) + ".old")
             manifest = self.ocdir / ".installed" / (part + ".md5")
             shutil.rmtree(new, ignore_errors=True)
@@ -1019,8 +1030,7 @@ class SocUpdater(Updater):
                 self._chmod(new / "oc-mcu-flash", 0o755)
             elif part == "tunneled":
                 # executable means tunnel mode: keep whichever mode is set
-                tunnel = (dest / "tunneled.sh").is_file() and os.access(str(dest / "tunneled.sh"), os.X_OK)
-                self._chmod(new / "tunneled.sh", 0o755 if tunnel else 0o644)
+                self._chmod(new / "tunneled.sh", 0o755 if tunneled else 0o644)
                 self._chmod(new / "oc-tunneled", 0o755)
             if dest.is_dir():
                 os.rename(str(dest), str(old))
@@ -1029,7 +1039,8 @@ class SocUpdater(Updater):
             shutil.rmtree(old, ignore_errors=True)
             self.log("loopscript %s: updated" % part)
             changed = True
-            self._needs.add(RESTART_FOR.get(part, "reboot"))
+            if needs_reboot(part, files, tunneled):
+                self._needs.add("reboot")
             if part == "startup":
                 self.repair_moonraker_repo()
                 self.install_login()
@@ -1061,7 +1072,6 @@ class SocUpdater(Updater):
                 write_atomic(self.firmware_exe, launcher.read_bytes(), 0o755)
                 self.log("firmwareExe: updated")
                 changed = True
-                self._needs.add("reboot")
         except OSError as e:
             self.log("firmwareExe: update failed: %s" % e)
         # Only where FlashForge's module folder exists, i.e. on the printer.
@@ -1072,12 +1082,10 @@ class SocUpdater(Updater):
                 write_atomic(self.early_hook, hook.read_bytes(), 0o755)
                 self.log("driver.sh: updated")
                 changed = True
-                self._needs.add("reboot")
         except OSError as e:
             self.log("driver.sh: update failed: %s" % e)
-        self._needs.discard(None)
         os.sync()
-        if changed:
+        if "reboot" in self._needs:
             try:
                 self.api("/printer/gcode/script", "POST", {"script": 'RESPOND MSG="OpenCreator startup files '
                          'updated; they take effect after the next reboot."'})
@@ -1162,7 +1170,7 @@ class SocUpdater(Updater):
             self.repair_heater_control()
             self.record_success(conflicts, head)
             if changed:
-                self._needs.add("config")
+                self._needs.add("klipper")
         finally:
             self.cleanup()
         self._conflicted = (head, self.config_state()) if conflicts and not self._transient else None
@@ -1623,9 +1631,6 @@ class PiUpdater(Updater):
         self.klipper = Path(os.environ.get("OC_UPDATER_KLIPPER_DIR", str(home / "klipper")))
         kw.setdefault("moonraker", os.environ.get("OC_UPDATER_MOONRAKER_API", MOONRAKER))
         super().__init__(config, repo, "pi/config", patterns=("**/*.cfg", ".fluidd-theme/*"), **kw)
-        # The folder can be anywhere: the one that oc-plugin put in its config for Klipper
-        menu = re.search(r"^path: *(.+)/\.menu\.json *$", self._read(self.config / "plugins" / "_oc-plugins.cfg"), re.M)
-        self.restart_dir = Path(menu.group(1)) if menu else None
 
     def pull_klipper(self) -> bool:
         if not (self.klipper / ".git").is_dir():
@@ -1657,10 +1662,8 @@ class PiUpdater(Updater):
             self.record_success(conflicts, head)
         finally:
             self.cleanup()
-        if self.pull_klipper():
+        if self.pull_klipper() or changed:
             self._needs.add("klipper")
-        if changed:
-            self._needs.add("config")
         if restart:
             self.restart_klipper(conflicts)
             self.note_restart()
